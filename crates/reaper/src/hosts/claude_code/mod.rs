@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use reaper_core::rules::MESSAGE;
 
-use crate::engine::{ASKED, CARRY_ON, Check, Decision, Engine, FOR_THE_PERSON, stopped};
+use crate::engine::{ASKED, CARRY_ON, Check, Decision, Engine, FOR_THE_PERSON, asked_in, stopped};
 
 pub const HOST: &str = "claude-code";
 
@@ -86,13 +86,24 @@ fn unattended(event: &Value) -> bool {
 const ALLOW_ONCE: &str = "Allow once";
 
 /// What `reaper ask` answers when nobody sees Claude Code's permission prompts (auto mode and
-/// the modes that skip them): its question tool still reaches the person, in every mode.
-const ASK_BY_QUESTION: &str = "Ask the person with AskUserQuestion: say what the blocked call does and why it's needed, \
-     with the options \"Allow once\" and \"Don't\". Then make the same call again; it runs only if they pick Allow once.";
+/// the modes that skip them): its question tool still reaches the person, in every mode. The
+/// agent writes the question, so it's told to give the way the rule suggests too, as the
+/// permission prompt would.
+fn ask_by_question(redirect: &str) -> String {
+    format!(
+        "Ask the person with AskUserQuestion: say what the blocked call does, why it's needed, and the way reaper \
+         suggests instead (\"{redirect}\"), with the options \"Allow once\" and \"Don't\". Then make the same call \
+         again; it runs only if they pick Allow once."
+    )
+}
 
 /// A subagent has no question tool to reach the person with.
-const ASK_THROUGH_MAIN: &str =
-    "Only the main agent can ask the person. Say in your report that this call needs their go-ahead, and why.";
+fn ask_through_main(redirect: &str) -> String {
+    format!(
+        "Only the main agent can ask the person. Say in your report that this call needs their go-ahead, why, and the \
+         way reaper suggests instead (\"{redirect}\")."
+    )
+}
 
 const NOT_ALLOWED: &str = "The person didn't allow it. Continue the task another way.";
 const NOT_ASKED: &str =
@@ -107,15 +118,11 @@ fn question_answer(path: &str) -> Option<bool> {
     for entry in text.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()) {
         for block in entry["message"]["content"].as_array().into_iter().flatten() {
             match block["type"].as_str() {
-                Some("tool_use") if block["name"] == "Bash" => {
-                    let words: Vec<&str> =
-                        block["input"]["command"].as_str().unwrap_or_default().split_whitespace().take(2).collect();
-                    if let [program, "ask"] = words.as_slice()
-                        && (*program == "reaper" || program.ends_with("/reaper"))
-                    {
-                        questions.clear();
-                        answer = None;
-                    }
+                Some("tool_use")
+                    if block["name"] == "Bash" && block["input"]["command"].as_str().and_then(asked_in).is_some() =>
+                {
+                    questions.clear();
+                    answer = None;
                 }
                 Some("tool_use") if block["name"] == "AskUserQuestion" => {
                     questions.extend(block["id"].as_str().map(String::from));
@@ -460,7 +467,9 @@ fn reply_in(engine: &Engine, event: &Value, entrypoint: &str) -> Option<Value> {
                     }
                 })),
                 Decision::Noted { message } if message == ASKED && unattended(event) => {
-                    Some(deny(if agent == session { ASK_BY_QUESTION } else { ASK_THROUGH_MAIN }))
+                    let asking = engine.store.session(HOST, agent).asking;
+                    let redirect = engine.redirect_of(asking.map(|(rule, ..)| rule).as_deref().unwrap_or_default());
+                    Some(deny(&if agent == session { ask_by_question(&redirect) } else { ask_through_main(&redirect) }))
                 }
                 Decision::Noted { message } => Some(deny(&message)),
                 // Changing reaper itself: the person decides, in the same prompt. A session that
@@ -607,7 +616,10 @@ mod tests {
 
         // Allowed once: that call runs, and the next one like it is blocked as before.
         auto(None, "psql prod");
-        assert_eq!(auto(None, "reaper ask 'read-only query for the incident'"), Some(deny(ASK_BY_QUESTION)));
+        assert_eq!(
+            auto(None, "reaper ask 'read-only query for the incident'"),
+            Some(deny(&ask_by_question("Use the staging database.")))
+        );
         write(&[answered("q0", ALLOW_ONCE), ask.clone(), question.clone(), answered("q1", ALLOW_ONCE)]);
         assert_eq!(auto(None, "psql prod"), None, "the person picked Allow once");
         assert!(sandbox.events().ends_with(&["agent.asked".into(), "agent.answered".into()]));
@@ -628,7 +640,10 @@ mod tests {
         // A subagent can't reach the person itself.
         engine.restart(HOST, "s1");
         auto(Some("sub"), "psql prod -c 4");
-        assert_eq!(auto(Some("sub"), "reaper ask 'needed'"), Some(deny(ASK_THROUGH_MAIN)));
+        assert_eq!(
+            auto(Some("sub"), "reaper ask 'needed'"),
+            Some(deny(&ask_through_main("Use the staging database.")))
+        );
         assert_eq!(auto(Some("sub"), "psql prod -c 4"), Some(deny(NOT_ASKED)));
     }
 

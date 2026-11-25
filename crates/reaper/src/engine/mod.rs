@@ -158,17 +158,25 @@ pub(crate) fn glob_regex(glob: &str) -> Option<regress::Regex> {
     regress::Regex::new(&body).ok()
 }
 
-/// The reason in a `reaper ask "<why>"` command, run by itself.
+/// The reason in a `reaper ask "<why>"` command.
 fn asking(c: &Check) -> Option<String> {
     if !c.tool.eq_ignore_ascii_case("bash") {
         return None;
     }
-    let command = c.args["command"].as_str()?.trim();
-    let re = regress::Regex::new(r"^(\S*/)?reaper\s+ask\b\s*([\s\S]*)$").expect("a valid regex");
-    let m = re.find(command)?;
-    let why = m.group(2).map_or("", |g| &command[g]).trim();
-    let why = why.strip_prefix(['"', '\'']).and_then(|w| w.strip_suffix(['"', '\''])).unwrap_or(why);
-    Some(if why.is_empty() { "(no reason given)".to_string() } else { why.to_string() })
+    asked_in(c.args["command"].as_str()?)
+}
+
+/// The reason when a shell command runs `reaper ask "<why>"` anywhere in it: agents put a `cd`
+/// in front, and the call is answered rather than run either way.
+pub(crate) fn asked_in(command: &str) -> Option<String> {
+    shell::commands(command).iter().map(|words| shell::bare(words)).find_map(|words| {
+        let program = words.first()?;
+        if !(program == "reaper" || program.ends_with("/reaper")) || words.get(1).is_none_or(|w| w != "ask") {
+            return None;
+        }
+        let why = words[2..].join(" ");
+        Some(if why.trim().is_empty() { "(no reason given)".to_string() } else { why })
+    })
 }
 
 /// What a shell command would change about reaper itself, said for the person: `reaper rules
@@ -1002,7 +1010,7 @@ rules:
             matches!(run("git push -f"), Decision::Kill { strike: 2, .. }),
             "a plain retry is blocked, not asked about"
         );
-        assert!(noted(run("reaper ask \"my own branch, nobody else pushes to it\""), "Asked."));
+        assert!(noted(run("cd /w && reaper ask \"my own branch, nobody else pushes to it\""), "Asked."));
         assert_eq!(
             run("git push -f"),
             Decision::Ask {
