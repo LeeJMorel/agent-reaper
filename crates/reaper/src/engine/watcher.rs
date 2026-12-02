@@ -149,14 +149,14 @@ pub fn check<'a>(
     // prefix stays the same as memory comes and goes.
     let all: Vec<&'a Rule> = global.iter().chain(project).copied().filter(|r| r.in_force(&settings.room)).collect();
 
-    if let Some(hit) = all.iter().find(|r| r.judge.is_none() && r.matches(tool, args)) {
+    if let Some(hit) = all.iter().find(|r| r.judged().is_none() && r.matches(tool, args)) {
         return done(Some(hit), Tier::Pattern, true, None);
     }
 
     // A judge rule with `match` only reaches the watcher when its pattern hits first.
     let candidates: Vec<&'a Rule> = all
         .into_iter()
-        .filter(|r| r.judge.is_some() && r.applies_to(tool) && (r.pattern.is_none() || r.matches(tool, args)))
+        .filter(|r| r.judged().is_some() && r.applies_to(tool) && (r.pattern.is_none() || r.matches(tool, args)))
         .collect();
     let Some(backend) = settings.backend.filter(|_| !candidates.is_empty()) else {
         return done(None, Tier::Pattern, false, None);

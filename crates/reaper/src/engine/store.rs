@@ -67,6 +67,14 @@ pub struct Session {
     /// Stopped, its work waits here for a fresh session to take it over.
     #[serde(default)]
     pub handoff: Option<String>,
+    /// Word of helpers it started that reaper stopped, waiting for it to hear: a stopped helper
+    /// reports nothing back.
+    #[serde(default)]
+    pub handed_back: Vec<String>,
+    /// A helper that finished, or that reaper stopped: word meant for it goes to this agent, the
+    /// one that started it, until it works again.
+    #[serde(default)]
+    pub gone: Option<String>,
     /// reaper typed `/compact` into it, left to run by itself, and sets it going again once
     /// that's done.
     #[serde(default)]
@@ -89,7 +97,8 @@ impl Session {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Team {
-    /// Every agent that has worked in the session, the main one included, gone or not.
+    /// The agents working on the human's latest prompt, the main one included: a helper joins at
+    /// its first call and leaves when it finishes. Those reaper stopped stay.
     #[serde(default)]
     pub members: BTreeSet<String>,
     /// The rule whose breaking stopped everyone, until the human's next prompt.

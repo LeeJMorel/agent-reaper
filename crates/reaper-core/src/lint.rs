@@ -67,8 +67,17 @@ impl Linter {
         if rule.id.is_empty() {
             self.push(Level::Error, p, None, "rule has no id".into());
         }
-        if rule.pattern.is_none() && rule.judge.is_none() {
-            self.push(Level::Error, p, id, "rule needs `match`, `judge`, or both".into());
+        if rule.pattern.is_none() && rule.judge.is_none() && rule.remind.is_none() {
+            self.push(Level::Error, p, id, "rule needs `match`, `judge` or `remind`".into());
+        }
+        if let Some(remind) = &rule.remind {
+            if let Some(m) = self.negative.find(remind) {
+                let word = &remind[m.range()];
+                self.push(Level::Warn, p, id, format!("remind says \"{word}\": phrase it as what to do"));
+            }
+            if rule.judge.as_deref().is_some_and(|judge| echoes(remind, judge)) {
+                self.push(Level::Warn, p, id, "remind repeats the rule's description to the agent".into());
+            }
         }
         for (key, pattern) in rule.pattern.iter().flatten() {
             if let Err(e) = Regex::new(pattern) {
@@ -116,7 +125,8 @@ impl Linter {
                 self.push(Level::Warn, p, id, "`free` reads /proc/meminfo, so this rule only applies on Linux".into());
             }
         }
-        if !rule.stops() {
+        // Without a redirect, a reminder is told again.
+        if !rule.stops() && (rule.redirect.is_some() || rule.remind.is_none()) {
             match &rule.redirect {
                 None => self.push(
                     Level::Warn,
@@ -186,6 +196,13 @@ pub fn lint(config: &Config) -> Vec<Issue> {
             None,
             None,
             "`judge` rules need a `watcher` backend; without one they never fire".into(),
+        ),
+        None if config.all_rules().any(|(_, r)| r.judged().is_some()) => l.push(
+            Level::Warn,
+            None,
+            None,
+            "`remind` rules without `match` or `judge` need a `watcher` to watch for them; without one agents are only reminded"
+                .into(),
         ),
         None => {}
         Some(w) => {
@@ -299,6 +316,30 @@ rules:
         assert!(messages(&issues, "c").contains("not a valid regex"));
         assert!(issues.iter().any(|i| i.message == "duplicate rule id"));
         assert!(issues.iter().any(|i| i.message.contains("watcher")));
+    }
+
+    #[test]
+    fn a_reminder_is_phrased_as_what_to_do_and_stands_in_for_a_redirect() {
+        let issues = lint(
+            &parse(
+                r#"
+rules:
+  - { id: ts, remind: Write new code in TypeScript. }
+  - { id: js, tools: [write], remind: "Never write plain JavaScript." }
+  - { id: gen, judge: editing files in the generated client folder, remind: Leave the generated client folder to the generator. }
+"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(messages(&issues, "ts"), "", "no redirect needed: the reminder is told again");
+        assert!(messages(&issues, "js").contains("remind says \"Never\""));
+        assert!(messages(&issues, "gen").contains("remind repeats"));
+        assert!(issues.iter().any(|i| i.message.starts_with("`judge` rules need")), "{issues:#?}");
+        let only_reminders = lint(&parse("rules: [{ id: ts, remind: Write new code in TypeScript. }]").unwrap());
+        assert!(only_reminders[0].message.contains("agents are only reminded"), "{only_reminders:#?}");
+        assert!(
+            lint(&parse("rules: [{ id: ts, match: { path: '\\.js$' }, remind: Use TypeScript. }]").unwrap()).is_empty()
+        );
     }
 
     #[test]

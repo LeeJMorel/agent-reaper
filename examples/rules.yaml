@@ -1,8 +1,9 @@
 # ~/.config/reaper/rules.yaml — only you and the watcher read this. Agents never see it.
 #
 # Each rule describes a violation privately (`match` and/or `judge`) and says what to
-# do instead (`redirect`). The redirect is all the agent ever hears, so phrase it as an
-# instruction, not a prohibition. `reaper lint` flags redirects that say "don't".
+# do instead (`redirect`). The redirect, and a rule's `remind`, are all the agent ever
+# hears, so phrase them as instructions, not prohibitions. `reaper lint` flags ones that
+# say "don't".
 
 # Watcher model for `judge` rules. Any OpenAI-compatible endpoint works
 # (Ollama, llama.cpp, vLLM, OpenRouter, OpenAI…); `kind: anthropic` uses the Messages API.
@@ -83,3 +84,10 @@ projects:
         tools: [message, edit, write]
         judge: Proposing, describing or writing a data model that departs from the community bridge model described in docs/schema.md.
         redirect: Follow docs/schema.md for every entity and relation.
+
+      # `remind` is told to every agent as it starts work here, at no strike. With no `match`
+      # or `judge`, the watcher then checks its edits against it, and an agent that goes
+      # against it hears it again.
+      - id: typescript
+        tools: [edit, write]
+        remind: Write new code in TypeScript with strict types.

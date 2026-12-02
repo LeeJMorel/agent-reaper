@@ -207,7 +207,11 @@ pub struct Rule {
     pub pattern: Option<BTreeMap<String, String>>,
     /// Plain-language description of the violation, for the watcher model.
     pub judge: Option<String>,
-    /// What the agent is told after a kill.
+    /// Told to every agent as it starts working where the rule applies, and again after its
+    /// context is compacted: a reminder, at no strike. Without `match` or `judge`, the watcher
+    /// then judges calls against it (see `judged`).
+    pub remind: Option<String>,
+    /// What the agent is told after a kill. Without it, a rule's reminder is told again.
     pub redirect: Option<String>,
     /// `redirect` (default) or `stop`.
     pub action: Option<String>,
@@ -254,6 +258,7 @@ impl Rule {
         put(&mut map, "tools", self.tools.clone());
         put(&mut map, "match", self.pattern.as_ref().map(|m| json!(m)));
         put(&mut map, "judge", self.judge.clone());
+        put(&mut map, "remind", self.remind.clone());
         put(&mut map, "redirect", self.redirect.clone());
         put(&mut map, "action", self.action.clone());
         put(&mut map, "strikes", self.strikes);
@@ -263,8 +268,23 @@ impl Rule {
         map.into()
     }
 
+    /// What the watcher judges a call against: `judge`, or for a rule that only reminds, going
+    /// against its reminder. `None`: the rule's pattern decides, or nothing does.
+    pub fn judged(&self) -> Option<String> {
+        match (&self.judge, &self.remind, &self.pattern) {
+            (Some(judge), _, _) => Some(judge.trim().to_string()),
+            (None, Some(remind), None) => Some(format!("Going against the instruction \"{}\"", remind.trim())),
+            _ => None,
+        }
+    }
+
+    /// What an agent that breaks the rule is told: its redirect, or else its reminder again.
+    pub fn told(&self) -> Option<&str> {
+        self.redirect.as_deref().or(self.remind.as_deref())
+    }
+
     pub fn checked_by(&self) -> &'static str {
-        match (self.pattern.is_some(), self.judge.is_some()) {
+        match (self.pattern.is_some(), self.judged().is_some()) {
             (true, false) => "pattern",
             (false, true) => "watcher",
             (true, true) => "pattern+watcher",
@@ -611,7 +631,8 @@ mod tests {
                 ("global", "secrets"),
                 ("my-app", "prod-db"),
                 ("my-app", "generated-code"),
-                ("my-app", "bridge-schema")
+                ("my-app", "bridge-schema"),
+                ("my-app", "typescript")
             ]
         );
         assert!(config.unknown.is_empty() && config.all_rules().all(|(_, r)| r.unknown.is_empty()));
@@ -809,6 +830,24 @@ projects:
             "taking one out"
         );
         assert_eq!(portable(&json!({ "file_path": "a.md" }))["path"], "a.md");
+    }
+
+    #[test]
+    fn a_reminder_alone_is_the_watchers_to_judge_and_is_told_again_when_broken() {
+        let rules = parse(
+            "rules:\n  - { id: ts, remind: Write new code in TypeScript. }\n  - { id: pnpm, match: { command: '^npm\\b' }, remind: Use pnpm. }\n  - { id: db, judge: Touching prod., remind: Use the local database., redirect: Use staging. }\n",
+        )
+        .unwrap()
+        .rules;
+        assert_eq!(
+            rules[0].judged().as_deref(),
+            Some("Going against the instruction \"Write new code in TypeScript.\"")
+        );
+        assert_eq!((rules[0].checked_by(), rules[0].told()), ("watcher", Some("Write new code in TypeScript.")));
+        assert_eq!(rules[0].scope().unwrap().len(), MUTATING_TOOLS.len(), "as a judge rule: calls that change things");
+        assert_eq!((rules[1].judged(), rules[1].checked_by(), rules[1].told()), (None, "pattern", Some("Use pnpm.")));
+        assert_eq!((rules[2].judged().as_deref(), rules[2].told()), (Some("Touching prod."), Some("Use staging.")));
+        assert_eq!(rules[0].to_json()["remind"], "Write new code in TypeScript.");
     }
 
     #[test]

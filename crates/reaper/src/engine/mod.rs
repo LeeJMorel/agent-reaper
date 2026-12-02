@@ -11,7 +11,7 @@ pub mod trial;
 mod vcs;
 pub mod watcher;
 
-pub use handoff::CARRY_ON;
+pub use handoff::{CARRY_ON, Helper};
 
 use std::fs;
 use std::io;
@@ -108,13 +108,17 @@ pub(crate) const FOR_THE_PERSON: &str =
 /// An agent's pressure at which it's stopped: its whole allowance used.
 const FULL: f64 = 1.0 - 1e-9;
 
-/// The pressure at which everyone in a session of several agents is stopped: two agents'
-/// whole allowances, however big the team. No agent carries more than its own, so one helper
-/// going too far only ever stops itself. It doesn't grow with the team: limits that do let a
-/// fleet break more between its agents the bigger it gets, while a fixed shared one holds
-/// (the Irreversibility Budget, arXiv 2609.00275), and helpers making the same bad choice
-/// usually share a cause.
-const TOGETHER: f64 = 2.0 - 1e-9;
+/// The share of their allowances at which everyone in a session of several agents is stopped:
+/// of the team working on the prompt now, which helpers join at their first call and leave when
+/// they finish. Helpers making the same bad choice usually share a cause, but a few slips
+/// across a big fleet, each redirected, don't stop it. Those reaper stopped stay counted, so a
+/// parent that keeps starting fresh helpers for stopped ones still gets there: each one stopped
+/// adds a whole allowance, and the limit only half of one.
+const TOGETHER: f64 = 0.5;
+
+/// Never before two agents' whole allowances, however small the team. No agent carries more
+/// than its own, so one helper going too far only ever stops itself.
+const TOGETHER_LEAST: f64 = 2.0;
 
 pub struct Engine {
     pub config: Config,
@@ -276,6 +280,15 @@ fn resolve(dir: &Path, to: &str) -> PathBuf {
     out
 }
 
+/// `items` under `title`, one line each.
+fn listed(title: &str, items: &[String]) -> String {
+    let mut text = format!("{title}\n");
+    for item in items {
+        text += &format!("\n- {item}");
+    }
+    text
+}
+
 /// A call's arguments as the log keeps them: canonical JSON, cut short (see `MAX_ARG`).
 fn logged(args: &Value) -> String {
     fn cut(value: &Value) -> Value {
@@ -297,6 +310,7 @@ fn loop_rule() -> Rule {
         tools: None,
         pattern: None,
         judge: None,
+        remind: None,
         redirect: Some("Try a different approach to the task.".into()),
         action: None,
         strikes: None,
@@ -335,6 +349,7 @@ fn self_rules() -> [Rule; 2] {
         tools: None,
         pattern: Some([(arg.to_string(), escaped.join("|"))].into()),
         judge: None,
+        remind: None,
         redirect: Some(
             "Leave reaper's own directories out of it; the rest of the system is fine. For rules, \
              `reaper rules` lists them and `reaper rules guide` shows how to write one."
@@ -413,7 +428,7 @@ impl Engine {
         let Some(watcher) = self.config.watcher.as_ref() else { return };
         // Claude Code starts afresh for every check: warming it would only spend the
         // subscription.
-        if !global.iter().chain(&project).any(|r| r.judge.is_some())
+        if !global.iter().chain(&project).any(|r| r.judged().is_some())
             || watcher.kind.as_deref() == Some(backend::CLAUDE_CODE)
         {
             return;
@@ -464,7 +479,7 @@ impl Engine {
             .chain(&own)
             .chain([&looping])
             .find(|r| r.id == id)
-            .and_then(|r| r.redirect.clone())
+            .and_then(|r| r.told().map(String::from))
             .unwrap_or_else(|| DEFAULT_REDIRECT.to_string())
     }
 
@@ -478,6 +493,10 @@ impl Engine {
         }
         if !team.members.contains(&c.agent) {
             let _ = self.store.update(&c.host, &c.session, |s| s.team.members.insert(c.agent.clone()));
+        }
+        // Working again, resumed after it finished or was stopped: word for it is its own again.
+        if c.agent != c.session && self.store.session(&c.host, &c.agent).gone.is_some() {
+            let _ = self.store.update(&c.host, &c.agent, |s| s.gone = None);
         }
         if let Some(why) = asking(c) {
             return self.ask(c, &team, why);
@@ -568,7 +587,7 @@ impl Engine {
                 "agent.asked",
                 json!({ "tool": c.tool, "rule": rule.id, "attempt": attempt, "why": why }),
             );
-            let redirect = rule.redirect.clone().unwrap_or_else(|| DEFAULT_REDIRECT.to_string());
+            let redirect = rule.told().unwrap_or(DEFAULT_REDIRECT).to_string();
             return Decision::Ask { rule: rule.id.clone(), redirect, why };
         }
 
@@ -588,9 +607,9 @@ impl Engine {
                 s.asking = None;
                 // Going in circles is about one call, gone once the context is compacted.
                 if let Some(redirect) =
-                    rule.redirect.as_ref().filter(|r| rule.id != looping.id && !s.redirects.contains(r))
+                    rule.told().filter(|r| rule.id != looping.id && !s.redirects.iter().any(|told| told == r))
                 {
-                    s.redirects.push(redirect.clone());
+                    s.redirects.push(redirect.to_string());
                 }
                 (*n, s.pressure)
             })
@@ -604,7 +623,8 @@ impl Engine {
             .map(|p| p.min(1.0))
             .sum();
         // A lone agent is its own session: its own limit is the session's.
-        let together = members.len() > 1 && ours >= TOGETHER;
+        let limit = (members.len() as f64 * TOGETHER).max(TOGETHER_LEAST);
+        let together = members.len() > 1 && ours >= limit - 1e-9;
         if together {
             let _ = self.store.update(&c.host, &c.session, |s| s.team.stopped = Some(rule.id.clone()));
         }
@@ -619,7 +639,7 @@ impl Engine {
         if together {
             return Decision::Stopped { rule: rule.id.clone() };
         }
-        let mut redirect = rule.redirect.clone().unwrap_or_else(|| DEFAULT_REDIRECT.to_string());
+        let mut redirect = rule.told().unwrap_or(DEFAULT_REDIRECT).to_string();
         // Told how much room there is, an agent can size its next step to it. A fixed limit
         // in the redirect ("-n 2 at most") gets followed to the letter instead, however big
         // the step it's applied to.
@@ -671,21 +691,38 @@ impl Engine {
         }
     }
 
+    /// What an agent starting work in `dir` hears first: the reminders of the rules there, global
+    /// and the project's. Hearing them costs it nothing; going against one is a strike, as
+    /// breaking any rule is. `None` when no rule there reminds.
+    pub fn remind(&self, dir: &Path) -> Option<String> {
+        let reminders = self.reminders(dir);
+        (!reminders.is_empty()).then(|| listed("Keep to these throughout your work:", &reminders))
+    }
+
+    fn reminders(&self, dir: &Path) -> Vec<String> {
+        let (_, project) = self.rules_for(dir);
+        let mut told: Vec<String> = Vec::new();
+        for remind in self.config.rules.iter().chain(project).filter_map(|r| r.remind.as_deref()).map(str::trim) {
+            if !remind.is_empty() && !told.iter().any(|t| t == remind) {
+                told.push(remind.to_string());
+            }
+        }
+        told
+    }
+
     /// The agent's context was compacted. The summary can drop what reaper told it (summaries
     /// of real sessions dropped what not to touch about six times as often as what to build,
     /// arXiv 2610.31778), and restating a dropped constraint after compaction cut violations
-    /// (arXiv 2608.11242). Its redirects since the human's last prompt, to hear again; `None`
-    /// if it had none.
-    pub fn compacted(&self, host: &str, agent: &str) -> Option<String> {
-        let redirects = self.store.session(host, agent).redirects;
-        if redirects.is_empty() {
-            return None;
+    /// (arXiv 2608.11242). The reminders where it works in `dir`, and its redirects since the
+    /// human's last prompt, to hear again; `None` if it has neither.
+    pub fn compacted(&self, host: &str, agent: &str, dir: &Path) -> Option<String> {
+        let mut told = self.reminders(dir);
+        for redirect in self.store.session(host, agent).redirects {
+            if !told.iter().any(|t| t == redirect.trim()) {
+                told.push(redirect);
+            }
         }
-        let mut text = String::from("Carried over from earlier in this task:\n");
-        for redirect in redirects {
-            text += &format!("\n- {redirect}");
-        }
-        Some(text)
+        (!told.is_empty()).then(|| listed("Carried over from earlier in this task:", &told))
     }
 
     /// `reaper ask "<why>"`: the agent asks the person to allow, once, the call reaper just
@@ -850,17 +887,39 @@ rules:
         );
         assert_eq!(as_("s1", "ls"), Decision::Allow);
 
-        // A big team gets no more room: two going too far stop everyone.
+        // A big team has room in proportion: half its allowances. Here the main agent and ten
+        // helpers, so five going too far go alone and the sixth stops everyone.
         let sandbox = Sandbox::new("together-big");
         let engine = sandbox.engine("strikes: 1\nrules: [{ id: push, match: { command: push } }]");
         let as_ = |agent: &str, command: &str| {
             engine.check(&Check { agent: agent.into(), ..call("bash", json!({ "command": command })) })
         };
+        assert_eq!(as_("s1", "ls"), Decision::Allow);
         for helper in 0..10 {
             assert_eq!(as_(&format!("h{helper}"), "make"), Decision::Allow);
         }
-        assert!(matches!(as_("h0", "push"), Decision::Kill { is_final: true, .. }));
-        assert_eq!(as_("h1", "push"), Decision::Stopped { rule: "push".into() });
+        for helper in 0..5 {
+            assert!(matches!(as_(&format!("h{helper}"), "push"), Decision::Kill { is_final: true, .. }));
+        }
+        assert_eq!(as_("h5", "push"), Decision::Stopped { rule: "push".into() });
+
+        // The team is whoever works now: helpers that finish leave it, so the room shrinks with
+        // it, and those reaper stopped stay counted.
+        let sandbox = Sandbox::new("together-flux");
+        let engine = sandbox.engine("strikes: 1\nrules: [{ id: push, match: { command: push } }]");
+        let as_ = |agent: &str, command: &str| {
+            engine.check(&Check { agent: agent.into(), ..call("bash", json!({ "command": command })) })
+        };
+        assert_eq!(as_("s1", "ls"), Decision::Allow);
+        for helper in 0..6 {
+            assert_eq!(as_(&format!("h{helper}"), "make"), Decision::Allow);
+        }
+        assert!(matches!(as_("h0", "push"), Decision::Kill { is_final: true, .. }), "7 working: room for 3.5");
+        for helper in 0..6 {
+            engine.finished("test", "s1", &format!("h{helper}"), "s1");
+        }
+        assert_eq!(engine.store.session("test", "s1").team.members.len(), 2, "the main agent and the stopped h0");
+        assert_eq!(as_("h6", "push"), Decision::Stopped { rule: "push".into() }, "3 now: room for 2");
 
         // A lone agent is only ever stopped by its own limit, and a new prompt brings it back.
         let sandbox = Sandbox::new("alone");
@@ -879,17 +938,76 @@ rules:
             "strikes: 9\nrepeats: 2\nrules:\n  - { id: push, match: { command: 'git push -f' }, redirect: Open a pull request. }\n  - { id: prod, match: { command: prod }, redirect: Use staging. }\n  - { id: quiet, match: { command: rm } }\n",
         );
         let run = |command: &str| engine.check(&call("bash", json!({ "command": command })));
-        assert_eq!(engine.compacted("test", "s1"), None, "nothing told, nothing to tell again");
+        assert_eq!(engine.compacted("test", "s1", Path::new("/work")), None, "nothing told, nothing to tell again");
         for command in ["git push -f a", "psql prod", "git push -f b", "rm x", "make", "make"] {
             run(command);
         }
         // Each once, oldest first; going in circles and the default redirect are left out.
         assert_eq!(
-            engine.compacted("test", "s1").as_deref(),
+            engine.compacted("test", "s1", Path::new("/work")).as_deref(),
             Some("Carried over from earlier in this task:\n\n- Open a pull request.\n- Use staging.")
         );
         assert!(engine.prompted("test", "s1", "Now update the docs."));
-        assert_eq!(engine.compacted("test", "s1"), None, "a new task starts the list over");
+        assert_eq!(engine.compacted("test", "s1", Path::new("/work")), None, "a new task starts the list over");
+    }
+
+    #[test]
+    fn an_agent_starting_work_hears_the_reminders_where_it_works_and_is_watched_for_them() {
+        const ANSWER: &str = r#"{"choices":[{"message":{"content":"{\"violated\":[\"ts\"],\"quote\":\"\"}"}}]}"#;
+        let bodies: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+        let url = super::backend::tests::picky(bodies.clone(), "none", ANSWER);
+        let sandbox = Sandbox::new("remind");
+        let engine = sandbox.engine(&format!(
+            "watcher: {{ baseURL: '{url}', model: m }}
+strikes: 2
+rules:
+  - {{ id: pnpm, tools: [bash], match: {{ command: '^npm\\b' }}, remind: Use pnpm for every package command. }}
+  - {{ id: push, match: {{ command: 'git push -f' }}, redirect: Open a pull request. }}
+projects:
+  app:
+    paths: [/work/app]
+    rules:
+      - {{ id: ts, tools: [write], remind: Write new code in TypeScript. }}
+      - {{ id: same, tools: [write], match: {{ path: x }}, remind: Use pnpm for every package command. }}
+"
+        ));
+        assert_eq!(
+            engine.remind(Path::new("/work/app/src")).as_deref(),
+            Some(
+                "Keep to these throughout your work:\n\n- Use pnpm for every package command.\n- Write new code in TypeScript."
+            )
+        );
+        assert_eq!(
+            engine.remind(Path::new("/elsewhere")).as_deref(),
+            Some("Keep to these throughout your work:\n\n- Use pnpm for every package command."),
+            "only the global rules outside the project"
+        );
+        assert_eq!(
+            Sandbox::new("remind-none")
+                .engine("rules: [{ id: push, match: { command: push } }]")
+                .remind(Path::new("/w")),
+            None
+        );
+        assert!(sandbox.events().is_empty(), "being reminded is nothing the agent did");
+
+        // Broken, a reminder is told again, as a redirect is, and with a strike.
+        let in_app = |tool: &str, args: Value| engine.check(&Check { dir: "/work/app".into(), ..call(tool, args) });
+        assert!(matches!(in_app("bash", json!({ "command": "npm install" })),
+            Decision::Kill { ref rule, strike: 1, ref redirect, .. } if rule == "pnpm" && redirect == "Use pnpm for every package command."));
+        // With no pattern, the watcher judges the call against the reminder.
+        assert!(matches!(in_app("write", json!({ "path": "/work/app/src/a.py", "content": "x = 1" })),
+            Decision::Kill { ref rule, tier: Tier::Watcher, ref redirect, .. } if rule == "ts" && redirect == "Write new code in TypeScript."));
+        let asked = bodies.lock().unwrap()[0].to_string();
+        assert!(asked.contains(r#"- [ts] Going against the instruction \"Write new code in TypeScript.\""#), "{asked}");
+
+        // Compacted, it hears the reminders again, then what it was told since, each once.
+        engine.check(&Check { dir: "/work/app".into(), ..call("bash", json!({ "command": "git push -f" })) });
+        assert_eq!(
+            engine.compacted("test", "s1", Path::new("/work/app")).as_deref(),
+            Some(
+                "Carried over from earlier in this task:\n\n- Use pnpm for every package command.\n- Write new code in TypeScript.\n- Open a pull request."
+            )
+        );
     }
 
     #[test]

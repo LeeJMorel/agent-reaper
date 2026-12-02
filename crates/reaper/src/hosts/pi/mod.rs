@@ -9,15 +9,18 @@
 //!       (plus "problem" when the rules on disk can't be used)
 //!   {"op":"warm","host":…,"agent":…,"dir":…,"goal":…}  → {"ok":true}, once the watcher has
 //!     the session's prefix: the human asked for something, so the prompt is logged too
-//!   {"op":"compacted","host":…,"agent":…}  → {"ok":true,"restate"?:…}, what reaper told the
-//!     agent since the human's last prompt, for it to hear again now that its context was compacted
+//!   {"op":"compacted","host":…,"agent":…,"dir":…}  → {"ok":true,"restate"?:…}, the reminders
+//!     where it works and what reaper told the agent since the human's last prompt, for it to
+//!     hear again now that its context was compacted
 //!   {"op":"event","host":"pi","agent":…,"type":"agent.idle",…fields}  → {"ok":true}
 //!     (agent.spawned and agent.idle add "reapAfterMs" while idle sessions are reaped: a
 //!     session starts out idle, and goes idle when its turn ends; for agent.reaped,
 //!     "file" names the saved session, which `reaper run` offers to resume, and without
 //!     `reaper run` the reply's "say" tells the human how; agent.died with "interactive"
 //!     (and "goal", the latest prompt, and "dir") adds "handoff", the first prompt for a fresh
-//!     session to take its work over, which announces itself with "after": the dead session's id)
+//!     session to take its work over, which announces itself with "after": the dead session's id;
+//!     agent.spawned adds "remind", what the agent is to hear before its first run, when a rule
+//!     where it works has a reminder)
 
 pub mod extension;
 pub mod install;
@@ -128,6 +131,11 @@ pub fn reply(engine: &Engine, request: &Value) -> Value {
             if let Some(handoff) = handoff {
                 reply["handoff"] = handoff.into();
             }
+            if kind == "agent.spawned"
+                && let Some(told) = engine.remind(&PathBuf::from(text(request, "dir")))
+            {
+                reply["remind"] = told.into();
+            }
             if matches!(kind.as_str(), "agent.spawned" | "agent.idle")
                 && let Some(ms) = engine.reap_after_ms()
             {
@@ -160,7 +168,7 @@ pub fn reply(engine: &Engine, request: &Value) -> Value {
         }
         Some("compacted") => {
             let mut reply = json!({ "ok": true });
-            if let Some(told) = engine.compacted(host, &text(request, "agent")) {
+            if let Some(told) = engine.compacted(host, &text(request, "agent"), &PathBuf::from(text(request, "dir"))) {
                 reply["restate"] = told.into();
             }
             reply
@@ -236,6 +244,24 @@ mod tests {
             "bookkeeping stays out of the log"
         );
         assert!(!log.contains("interactive"), "bookkeeping stays out of the log");
+    }
+
+    #[test]
+    fn a_new_session_hears_the_reminders_where_it_works_and_again_once_compacted() {
+        let sandbox = Sandbox::new("pi-remind");
+        let engine = sandbox.engine(
+            "reap: { idle: off }\nprojects:\n  app: { paths: [/w/app], rules: [{ id: ts, tools: [write], remind: Write new code in TypeScript. }] }\n",
+        );
+        let told = "Keep to these throughout your work:\n\n- Write new code in TypeScript.";
+        let spawned = |dir: &str| json!({ "op": "event", "agent": "s1", "type": "agent.spawned", "dir": dir });
+        assert_eq!(reply(&engine, &spawned("/w/app/src")), json!({ "ok": true, "remind": told }));
+        assert_eq!(reply(&engine, &spawned("/w/other")), json!({ "ok": true }));
+        assert_eq!(
+            reply(&engine, &json!({ "op": "compacted", "agent": "s1", "dir": "/w/app" })),
+            json!({ "ok": true, "restate": "Carried over from earlier in this task:\n\n- Write new code in TypeScript." })
+        );
+        let log = std::fs::read_to_string(sandbox.root.join("events.jsonl")).unwrap();
+        assert!(!log.contains("TypeScript"), "the reminder is the agent's, not the log's");
     }
 
     #[test]

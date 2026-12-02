@@ -46,13 +46,12 @@ pub fn hash(parts: &[&str]) -> String {
 }
 
 fn rule_block(title: &str, rules: &[&Rule]) -> String {
-    let mut judged: Vec<&Rule> = rules.iter().copied().filter(|r| r.judge.is_some()).collect();
+    let mut judged: Vec<(&str, String)> = rules.iter().filter_map(|r| Some((r.id.as_str(), r.judged()?))).collect();
     if judged.is_empty() {
         return String::new();
     }
-    judged.sort_by(|a, b| a.id.cmp(&b.id));
-    let lines: Vec<String> =
-        judged.iter().map(|r| format!("- [{}] {}", r.id, r.judge.as_deref().unwrap_or("").trim())).collect();
+    judged.sort_by(|a, b| a.0.cmp(b.0));
+    let lines: Vec<String> = judged.iter().map(|(id, judged)| format!("- [{id}] {judged}")).collect();
     format!("{title}:\n{}", lines.join("\n"))
 }
 
@@ -86,7 +85,7 @@ pub fn layout(global: &[&Rule], project: &[&Rule], goal: &str, tool: &str, args:
     };
     let prefix_id = hash(&[&system[0], &system[1], &system[2], &goal]);
     let mut ids: Vec<String> =
-        global.iter().chain(project).filter(|r| r.judge.is_some()).map(|r| r.id.clone()).collect();
+        global.iter().chain(project).filter(|r| r.judged().is_some()).map(|r| r.id.clone()).collect();
     ids.sort();
     ids.dedup();
     Prompt { system, goal, action, prefix_id, ids }

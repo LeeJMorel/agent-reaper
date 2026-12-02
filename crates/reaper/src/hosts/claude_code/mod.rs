@@ -9,14 +9,15 @@ pub mod install;
 pub mod watch;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
+use reaper_core::events::written;
 use reaper_core::rules::MESSAGE;
 
-use crate::engine::{ASKED, CARRY_ON, Check, Decision, Engine, FOR_THE_PERSON, asked_in, stopped};
+use crate::engine::{ASKED, CARRY_ON, Check, Decision, Engine, FOR_THE_PERSON, Helper, asked_in, stopped};
 
 pub const HOST: &str = "claude-code";
 
@@ -35,6 +36,11 @@ const TAKING_OVER: &str = "reaper: this session takes over the stopped one's wor
 const CARRYING_ON: &str = "reaper: this session carries on its work with a clean slate. Send any message to start it.";
 /// A `/clear` ends one session and starts the next straight away; a note older than this is stale.
 const CLEARING: Duration = Duration::from_secs(60);
+
+/// `text` added to what the agent knows, as hook `event`'s output.
+fn context(event: &str, text: &str) -> Value {
+    json!({ "hookSpecificOutput": { "hookEventName": event, "additionalContext": text } })
+}
 
 fn deny(reason: &str) -> Value {
     json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason } })
@@ -140,6 +146,57 @@ fn question_answer(path: &str) -> Option<bool> {
     answer
 }
 
+/// What Claude Code keeps beside the session's transcript about its subagent `agent` (`null`
+/// if nothing), and the transcript of the agent that started it.
+fn kept(event: &Value, agent: &str) -> (Value, Option<PathBuf>) {
+    let Some(transcript) = event["transcript_path"].as_str().map(Path::new) else { return (Value::Null, None) };
+    // `<session>.jsonl`, its subagents' in `<session>/subagents/`.
+    let (main, subagents) = match transcript.parent() {
+        Some(dir) if dir.ends_with("subagents") => (dir.parent().unwrap_or(dir).with_extension("jsonl"), dir.into()),
+        _ => (transcript.to_path_buf(), transcript.with_extension("").join("subagents")),
+    };
+    let meta = fs::read(subagents.join(format!("agent-{agent}.meta.json")))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .unwrap_or_default();
+    let started_by = match meta["parentAgentId"].as_str() {
+        Some(parent) => subagents.join(format!("agent-{parent}.jsonl")),
+        None => main,
+    };
+    (meta, Some(started_by))
+}
+
+/// The agent that started a subagent, from what Claude Code keeps about it: another subagent,
+/// or the session's main agent.
+fn parent_of(meta: &Value, session: &str) -> String {
+    meta["parentAgentId"].as_str().unwrap_or(session).into()
+}
+
+/// The subagent `agent`, as Claude Code keeps it: who started it, what that one called it, and
+/// the prompt it was started with (a fork's own, not the history it was given).
+fn helper(event: &Value, session: &str, agent: &str) -> Helper {
+    let (meta, started_by) = kept(event, agent);
+    let name = meta["description"].as_str().or(event["agent_type"].as_str().filter(|t| !t.is_empty()));
+    Helper {
+        parent: parent_of(&meta, session),
+        name: name.unwrap_or("helper").into(),
+        brief: meta["toolUseId"].as_str().zip(started_by).and_then(|(call, path)| prompt_of(&path, call)),
+    }
+}
+
+/// The prompt of the subagent call `id` in the transcript at `path`.
+fn prompt_of(path: &Path, id: &str) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    // Only lines naming the call are parsed: a session's transcript runs to megabytes.
+    text.lines().filter(|line| line.contains(id)).filter_map(|line| serde_json::from_str::<Value>(line).ok()).find_map(
+        |entry| {
+            let blocks = entry["message"]["content"].as_array()?;
+            let call = blocks.iter().find(|b| b["type"] == "tool_use" && b["id"] == id)?;
+            call["input"]["prompt"].as_str().map(String::from)
+        },
+    )
+}
+
 /// For sessions that started before reaper was installed, so no `UserPromptSubmit` recorded
 /// the prompt.
 fn prompt_from_transcript(path: &str) -> Option<String> {
@@ -192,7 +249,8 @@ fn final_reply(path: &str) -> Option<String> {
 /// hook hands it to a `reaper engine` it doesn't wait for: Claude Code waits on the hook.
 pub fn warm_request(event: &Value) -> Option<Value> {
     (event["hook_event_name"] == "UserPromptSubmit").then_some(())?;
-    let (agent, goal) = (event["session_id"].as_str()?, event["prompt"].as_str()?);
+    // A background helper reporting back sets no goal.
+    let (agent, goal) = (event["session_id"].as_str()?, event["prompt"].as_str().filter(|p| written(p).is_some())?);
     Some(json!({ "op": "warm", "host": HOST, "agent": agent, "dir": event["cwd"], "goal": goal }))
 }
 
@@ -324,6 +382,10 @@ fn reply_in(engine: &Engine, event: &Value, entrypoint: &str) -> Option<Value> {
         let attended = !entrypoint.is_empty() && !entrypoint.starts_with("sdk");
         let main = agent == session && attended;
         let mut fields = json!({ "rule": rule, "reason": reason });
+        // A stopped helper reports nothing back: the agent that started it hears from reaper.
+        if agent != session {
+            engine.hand_back(HOST, agent, &helper(event, session, agent), rule, together, &dir);
+        }
         if main && unattended(event) {
             engine.event(HOST, agent, "agent.died", fields);
             // Compacted, where reaper can type `/compact` into it, and set going again once that's
@@ -389,12 +451,13 @@ fn reply_in(engine: &Engine, event: &Value, entrypoint: &str) -> Option<Value> {
             engine.relieve(false);
             // Compacted, not by reaper: the summary may have dropped what reaper told it.
             if event["source"] == "compact" && !compacted {
-                let told = engine.compacted(HOST, agent)?;
-                return Some(
-                    json!({ "hookSpecificOutput": { "hookEventName": "SessionStart", "additionalContext": told } }),
-                );
+                return engine.compacted(HOST, agent, &dir).map(|told| context("SessionStart", &told));
             }
-            let work = engine.take_over(HOST, session, after.as_deref()?)?;
+            // Starting work, it hears the reminders where it works. Resumed, it has them already.
+            let remind = (event["source"] != "resume").then(|| engine.remind(&dir)).flatten();
+            let Some(work) = after.as_deref().and_then(|from| engine.take_over(HOST, session, from)) else {
+                return remind.map(|told| context("SessionStart", &told));
+            };
             // Only Claude Code run by a program sends a hook's first message, and only as it
             // starts; otherwise the handoff waits in context for the human's.
             // Compacted by reaper because nobody was there: reaper sets it going again too.
@@ -409,25 +472,41 @@ fn reply_in(engine: &Engine, event: &Value, entrypoint: &str) -> Option<Value> {
                 _ => TAKING_OVER,
             };
             Some(if entrypoint == "cli" || compacted {
+                let work = match remind {
+                    Some(told) => format!("{told}\n\n{work}"),
+                    None => work,
+                };
                 json!({ "systemMessage": note, "hookSpecificOutput": { "hookEventName": "SessionStart", "additionalContext": work } })
             } else {
-                json!({ "hookSpecificOutput": { "hookEventName": "SessionStart", "initialUserMessage": work } })
+                let mut output =
+                    json!({ "hookSpecificOutput": { "hookEventName": "SessionStart", "initialUserMessage": work } });
+                if let Some(told) = remind {
+                    output["hookSpecificOutput"]["additionalContext"] = told.into();
+                }
+                output
             })
         }
+        // A helper starts with none of the session's context: it hears the reminders itself.
+        "SubagentStart" => engine.remind(&dir).map(|told| context("SubagentStart", &told)),
         "UserPromptSubmit" => {
-            // reaper's own line, setting a compacted session going again, isn't the task.
-            if let Some(prompt) = event["prompt"].as_str().filter(|p| p.trim() != CARRY_ON) {
-                let _ = engine.store.update(HOST, session, |s| s.goal = Some(prompt.to_string()));
+            // A background helper reporting back isn't the human: the task, and a stop that
+            // lasts until they speak, stay as they were.
+            let prompt = event["prompt"].as_str().unwrap_or_default();
+            if written(prompt).is_some() {
+                // reaper's own line, setting a compacted session going again, isn't the task.
+                if prompt.trim() != CARRY_ON {
+                    let _ = engine.store.update(HOST, session, |s| s.goal = Some(prompt.to_string()));
+                }
+                engine.restart(HOST, session);
+                // Before its first call: the prompt itself is kept by an engine nobody waits for.
+                engine.revive(HOST, session);
             }
-            engine.restart(HOST, session);
-            // Before its first call: the prompt itself is kept by an engine nobody waits for.
-            engine.revive(HOST, session);
-            None
+            engine.handed_back(HOST, session).map(|word| context("UserPromptSubmit", &word))
         }
         "PreToolUse" => {
             announce(None, None);
             let tool = event["tool_name"].as_str().unwrap_or_default();
-            match judge(tool, event["tool_input"].clone()) {
+            let out = match judge(tool, event["tool_input"].clone()) {
                 Decision::Allow => {
                     if tool == "AskUserQuestion" {
                         engine.event(HOST, agent, "agent.asked", json!({}));
@@ -486,32 +565,52 @@ fn reply_in(engine: &Engine, event: &Value, entrypoint: &str) -> Option<Value> {
                         "permissionDecisionReason": format!("reaper: the agent wants to {change}."),
                     }
                 })),
+            };
+            // Being stopped, it hears once it's carried on.
+            if out.as_ref().is_some_and(|o| o["continue"] == false) {
+                return out;
             }
+            let Some(word) = engine.handed_back(HOST, agent) else { return out };
+            let mut out = out.unwrap_or_else(|| json!({}));
+            out["hookSpecificOutput"]["hookEventName"] = "PreToolUse".into();
+            out["hookSpecificOutput"]["additionalContext"] = word.into();
+            Some(out)
         }
         // A reply that breaks a rule doesn't end the turn: Claude carries on with the redirect.
+        // Nor does one given before it hears of helpers reaper stopped: their work is still to do.
         "Stop" => {
             let reply = event["last_assistant_message"]
                 .as_str()
                 .map(String::from)
                 .or_else(|| event["transcript_path"].as_str().and_then(final_reply));
+            let busy = json!({ "hook_event_name": "UserPromptSubmit", "session_id": session, "transcript_path": event["transcript_path"] });
             match reply.map(|text| judge(MESSAGE, json!({ "text": text }))) {
                 Some(Decision::Kill { rule, is_final: false, redirect, .. }) => {
                     engine.event(HOST, agent, "agent.redirected", json!({ "rule": rule, "redirect": redirect }));
-                    let busy = json!({ "hook_event_name": "UserPromptSubmit", "session_id": session, "transcript_path": event["transcript_path"] });
                     tell_watcher(engine, &busy);
                     Some(json!({ "decision": "block", "reason": redirect }))
                 }
                 Some(Decision::Kill { rule, is_final: true, .. }) => end_turn(&rule, false),
                 Some(Decision::Stopped { rule }) => end_turn(&rule, true),
-                _ => {
-                    engine.event(HOST, agent, "agent.idle", json!({}));
-                    None
-                }
+                _ => match engine.handed_back(HOST, agent) {
+                    Some(word) => {
+                        tell_watcher(engine, &busy);
+                        Some(json!({ "decision": "block", "reason": word }))
+                    }
+                    None => {
+                        engine.event(HOST, agent, "agent.idle", json!({}));
+                        None
+                    }
+                },
             }
         }
         // Announced first: a subagent that never used a tool would otherwise pass for a session.
         "SubagentStop" => {
             announce(None, None);
+            // Finished: it leaves the team, and word for it goes to the agent that started it.
+            if agent != session {
+                engine.finished(HOST, session, agent, &parent_of(&kept(event, agent).0, session));
+            }
             engine.event(HOST, agent, "agent.idle", json!({}));
             None
         }
@@ -874,6 +973,171 @@ mod tests {
             .collect();
         let expected = [("a", "strikes"), ("b", "together"), ("s1", "together")];
         assert_eq!(deaths, expected.map(|(a, r)| (a.to_string(), r.to_string())));
+    }
+
+    #[test]
+    fn a_new_agent_hears_the_reminders_where_it_works_and_a_resumed_one_has_them() {
+        let sandbox = Sandbox::new("cc-remind");
+        let engine = sandbox.engine(
+            "strikes: 2\nrules:\n  - { id: no-prod, tools: [bash], match: { command: prod }, redirect: Use the staging database. }\n  - { id: pnpm, tools: [bash], match: { command: '^npm\\b' }, remind: Use pnpm for every package command. }\n",
+        );
+        let told = "Keep to these throughout your work:\n\n- Use pnpm for every package command.";
+        let start =
+            |session: &str, source: &str| reply(&engine, &hook("SessionStart", session, json!({ "source": source })));
+        assert_eq!(start("s1", "startup"), Some(context("SessionStart", told)));
+        assert_eq!(start("s1", "resume"), None, "it has them already");
+        let helper = hook("SubagentStart", "s1", json!({ "agent_id": "sub", "agent_type": "Explore" }));
+        assert_eq!(reply(&engine, &helper), Some(context("SubagentStart", told)), "a helper hears them itself");
+        assert_eq!(
+            start("s1", "compact"),
+            Some(context(
+                "SessionStart",
+                "Carried over from earlier in this task:\n\n- Use pnpm for every package command."
+            ))
+        );
+        let mut npm = pre_tool_use("npm install");
+        npm["agent_id"] = "sub".into();
+        assert_eq!(reply(&engine, &npm), Some(deny("Use pnpm for every package command.")), "broken, told again");
+
+        // A fresh session taking over a stopped one's work hears the reminders first.
+        stopped_and_cleared(&engine);
+        let out = start("s2", "clear").unwrap();
+        let work = out["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+        assert!(
+            work.starts_with(&format!("{told}\n\nYou're taking over")) && work.ends_with("Use the staging database."),
+            "{work}"
+        );
+    }
+
+    /// A session's transcript at `root/s1.jsonl` where the main agent started the helper `lead`
+    /// (call `t1`) and `lead` started the fork `fork` (call `t2`), with what Claude Code keeps
+    /// about each beside it.
+    fn helpers_transcripts(root: &Path) -> PathBuf {
+        let started = |id: &str, prompt: &str| {
+            let call = json!({ "type": "tool_use", "id": id, "name": "Agent", "input": { "description": "x", "prompt": prompt } });
+            format!("{}\n", json!({ "type": "assistant", "message": { "content": [call] } }))
+        };
+        let subagents = root.join("s1/subagents");
+        fs::create_dir_all(&subagents).unwrap();
+        let noise = json!({ "type": "user", "message": { "content": "Split the fixtures between agents." } });
+        fs::write(root.join("s1.jsonl"), format!("{noise}\n{}", started("t1", "Load the users table."))).unwrap();
+        fs::write(subagents.join("agent-lead.jsonl"), started("t2", "Load the orders table.")).unwrap();
+        let meta = |name: &str, call: &str, parent: Option<&str>| {
+            let mut meta = json!({ "agentType": "general-purpose", "description": name, "toolUseId": call });
+            if let Some(parent) = parent {
+                meta["parentAgentId"] = parent.into();
+            }
+            meta.to_string()
+        };
+        fs::write(subagents.join("agent-lead.meta.json"), meta("Users table", "t1", None)).unwrap();
+        fs::write(subagents.join("agent-fork.meta.json"), meta("Orders table", "t2", Some("lead"))).unwrap();
+        root.join("s1.jsonl")
+    }
+
+    #[test]
+    fn a_stopped_helpers_work_goes_back_to_the_agent_that_started_it() {
+        let sandbox = Sandbox::new("cc-hand-back");
+        let engine = sandbox.engine(RULES);
+        let transcript = helpers_transcripts(&sandbox.root);
+        let call = |agent: &str, command: &str| {
+            let mut event = pre_tool_use(command);
+            event["transcript_path"] = transcript.to_string_lossy().into();
+            if agent != "s1" {
+                event["agent_id"] = agent.into();
+                event["agent_type"] = "general-purpose".into();
+            }
+            reply(&engine, &event)
+        };
+        call("lead", "psql prod");
+        assert_eq!(call("lead", "psql prod").unwrap()["continue"], false, "the helper stops");
+
+        let out = call("s1", "ls").unwrap();
+        assert_eq!(out["hookSpecificOutput"].get("permissionDecision"), None, "its own call goes ahead");
+        let word = out["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+        assert!(word.starts_with("reaper stopped the agent \"Users table\" before it finished"), "{word}");
+        assert!(word.contains("It was asked:\n\n> Load the users table.\n"), "the brief it was given: {word}");
+        assert!(word.ends_with("Use the staging database.") && !word.contains("no-prod"), "{word}");
+        assert_eq!(call("s1", "ls"), None, "heard once");
+
+        // A fork hands back to the helper that started it, with its own prompt, or, that one
+        // being stopped, on up. (On the next prompt: two helpers gone in one would stop everyone.)
+        reply(&engine, &hook("UserPromptSubmit", "s1", json!({ "prompt": "Now the orders." })));
+        call("fork", "psql prod");
+        call("fork", "psql prod");
+        let out = call("s1", "ls").unwrap();
+        let word = out["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+        assert!(word.contains("\"Orders table\"") && word.contains("> Load the orders table."), "{word}");
+    }
+
+    #[test]
+    fn a_helper_that_finished_leaves_the_team_and_passes_word_up() {
+        let sandbox = Sandbox::new("cc-hand-back-finished");
+        let engine = sandbox.engine(RULES);
+        let transcript = helpers_transcripts(&sandbox.root);
+        let event = |name: &str, agent: &str, command: &str| {
+            let mut event = hook(name, "s1", json!({ "transcript_path": transcript, "agent_id": agent }));
+            event.as_object_mut().unwrap().extend(pre_tool_use(command).as_object().unwrap().clone());
+            event["hook_event_name"] = name.into();
+            event["agent_id"] = agent.into();
+            reply(&engine, &event)
+        };
+        let fork_stops = || {
+            event("PreToolUse", "fork", "psql prod");
+            event("PreToolUse", "fork", "psql prod");
+        };
+        event("PreToolUse", "lead", "ls");
+        event("SubagentStop", "lead", "");
+        assert!(!engine.store.session(HOST, "s1").team.members.contains("lead"), "finished, it left the team");
+        fork_stops();
+        assert!(reply(&engine, &pre_tool_use("ls")).unwrap().to_string().contains("Orders table"), "s1 hears");
+
+        // Resumed, lead hears of its own again.
+        event("PreToolUse", "lead", "ls");
+        fork_stops();
+        assert_eq!(reply(&engine, &pre_tool_use("ls")), None);
+        assert!(event("PreToolUse", "lead", "ls").unwrap().to_string().contains("Orders table"));
+    }
+
+    #[test]
+    fn a_helper_reporting_back_is_not_the_human_but_brings_word_of_stopped_ones() {
+        let sandbox = Sandbox::new("cc-hand-back-notify");
+        let engine = sandbox.engine(RULES);
+        let transcript = helpers_transcripts(&sandbox.root);
+        let call = |agent: &str, command: &str| {
+            let mut event = pre_tool_use(command);
+            event["transcript_path"] = transcript.to_string_lossy().into();
+            event["agent_id"] = agent.into();
+            reply(&engine, &event)
+        };
+        let prompt = |text: &str| {
+            reply(&engine, &hook("UserPromptSubmit", "s1", json!({ "prompt": text, "transcript_path": transcript })))
+        };
+        prompt("Load the fixtures.");
+        // Two helpers going too far between them stop the session: a background helper's report
+        // doesn't start it again, nor become the task.
+        call("lead", "psql prod");
+        call("other", "psql prod");
+        call("lead", "psql prod");
+        call("other", "psql prod");
+        let report = "<task-notification>\n<status>completed</status>\n</task-notification>";
+        let notified = prompt(report).unwrap();
+        let notes: Vec<&str> =
+            notified["hookSpecificOutput"]["additionalContext"].as_str().unwrap().split("\n\n---\n\n").collect();
+        assert!(notes[0].contains("\"Users table\"") && notes[0].contains("> Load the users table."), "{}", notes[0]);
+        assert!(notes[1].contains("\"helper\"") && notes[1].contains("stopped them all"), "{}", notes[1]);
+        assert_eq!(engine.store.session(HOST, "s1").goal.as_deref(), Some("Load the fixtures."));
+        assert!(engine.store.session(HOST, "s1").team.stopped.is_some(), "stopped until the human speaks");
+        assert_eq!(warm_request(&hook("UserPromptSubmit", "s1", json!({ "prompt": report }))), None);
+
+        // Word that comes while it's about to finish keeps it going.
+        prompt("Go on.");
+        call("lead", "psql prod");
+        call("lead", "psql prod");
+        let stop = hook("Stop", "s1", json!({ "last_assistant_message": "Done." }));
+        let out = reply(&engine, &stop).unwrap();
+        assert_eq!(out["decision"], "block");
+        assert!(out["reason"].as_str().unwrap().contains("> Load the users table."), "{out}");
+        assert_eq!(reply(&engine, &stop), None);
     }
 
     #[test]

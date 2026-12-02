@@ -12,7 +12,9 @@ import type { ExtensionAPI, ExtensionContext, SessionBoundaryDraft } from "@eare
  *                 They are append-only: the session file keeps the original, labelled. Only
  *                 the tail changes, so the provider's cached prefix stays valid.
  *   3. redirect — a `custom_message` with the rule's positive instruction, and `continue: true`;
- *                 the ones since the human's last prompt again after the context is compacted
+ *                 the ones since the human's last prompt again after the context is compacted.
+ *                 Rules with a reminder are told before the session's first run, once, and again
+ *                 after compaction too
  *   4. stop     — at the strike limit the run is terminated instead of redirected
  *   5. reap     — a session left idle (finished, nothing typed, no dialog open) for the time
  *                 the engine names is shut down, freeing what it holds. Its conversation is
@@ -56,9 +58,13 @@ type EventReply = {
   live?: { file: string; mark: string }
   say?: string
   handoff?: string
+  /** On agent.spawned: what the agent hears before its first run, when a rule where it works reminds. */
+  remind?: string
 }
 export type Ask = <Reply>(request: Record<string, unknown>) => Promise<Reply>
 
+/** The reminders a session hears before its first run, kept in its file like any message. */
+const REMIND = "reaper.remind"
 /** Marks a session that took over from one reaper stopped, in its file: `{ agent }` is the old one. */
 const AFTER = "reaper.after"
 /** Opens the session that takes over. The human can run it too, while there's work waiting. */
@@ -180,6 +186,8 @@ export function reaper(ask: Ask = askReaper) {
     let handoff: string | undefined
     /** This session's file in reaper's list of live sessions, and where a request to reap it appears. */
     let live: { file: string; mark: string } | undefined
+    /** What this session is reminded of before its first run, from the engine. */
+    let remind: string | undefined
     let heartbeat: ReturnType<typeof setInterval> | undefined
     let stopListening: (() => void) | undefined
 
@@ -209,6 +217,7 @@ export function reaper(ask: Ask = askReaper) {
         })
         reapAfter = reply?.reapAfterMs
         live = reply?.live
+        remind = reply?.remind
       }
       return id
     }
@@ -292,9 +301,14 @@ export function reaper(ask: Ask = askReaper) {
     pi.on("input", async () => busy())
     // The human asked for something: checks are seconds away, so the watcher gets the rules
     // and this task now, while the agent's own model call runs. The console shows the prompt.
+    // Its first run starts with the reminders, once: a resumed session has them already.
     pi.on("before_agent_start", async (event, ctx) => {
       if (event.messageType !== "user") return
       tell({ op: "warm", host: HOST, agent: await agent(ctx), dir: ctx.cwd, goal: event.prompt })
+      const reminded = ctx.sessionManager
+        .getBranch()
+        .some((e) => e.type === "custom_message" && e.customType === REMIND)
+      if (remind && !reminded) return { message: { customType: REMIND, content: remind, display: true } }
     })
     pi.on("agent_start", async () => busy())
     pi.on("ui_prompt_start", async (_event, ctx) => {
@@ -438,8 +452,8 @@ export function reaper(ask: Ask = askReaper) {
     // redirects again, after the summary, without starting a turn of its own.
     pi.on("session_compact", async (_event, ctx) => {
       const id = await agent(ctx)
-      const reply = await ask<{ restate?: string }>({ op: "compacted", host: HOST, agent: id }).catch((e: Error) =>
-        warn(ctx, e.message),
+      const reply = await ask<{ restate?: string }>({ op: "compacted", host: HOST, agent: id, dir: ctx.cwd }).catch(
+        (e: Error) => warn(ctx, e.message),
       )
       if (reply?.restate)
         pi.sendMessage({ customType: "reaper.redirect", content: reply.restate, display: true }, { triggerTurn: false })

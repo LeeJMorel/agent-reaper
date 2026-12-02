@@ -528,6 +528,9 @@ fn rule_terms(rule: &Rule, width: usize) -> Vec<Line<'static>> {
     if let Some(judge) = &rule.judge {
         lines.extend(wrapped("judge", judge, Style::new(), width));
     }
+    if let Some(remind) = &rule.remind {
+        lines.extend(wrapped("remind", &format!("“{}”", remind.trim()), fg(Color::Yellow), width));
+    }
     let mut short = Vec::new();
     if let Some(free) = &rule.free {
         short.push(format!("free memory is below {free}"));
@@ -547,6 +550,14 @@ fn rule_terms(rule: &Rule, width: usize) -> Vec<Line<'static>> {
         ));
     }
     lines
+}
+
+fn redirect_terms(rule: &Rule, width: usize) -> Vec<Line<'static>> {
+    match (&rule.redirect, &rule.remind) {
+        (Some(text), _) => wrapped("redirect", &format!("“{}”", text.trim()), fg(Color::Yellow), width),
+        (None, Some(_)) => wrapped("redirect", "the reminder, again", dim(), width),
+        (None, None) => wrapped("redirect", "none: the agent is only told to continue", dim(), width),
+    }
 }
 
 fn agent_detail(app: &App, rows: usize, width: usize) -> Text<'static> {
@@ -733,10 +744,7 @@ fn proposal_detail(app: &App, proposal: &Proposal, width: usize) -> Text<'static
     let tools = rule.scope().map_or("all tools".to_string(), |tools| tools.join(", "));
     lines.extend(wrapped("checked", &format!("{} · {tools}", checked(rule)), Style::new(), width));
     lines.extend(rule_terms(rule, width));
-    lines.extend(match &rule.redirect {
-        Some(text) => wrapped("redirect", &format!("“{}”", text.trim()), fg(Color::Yellow), width),
-        None => wrapped("redirect", "none: the agent is only told to continue", dim(), width),
-    });
+    lines.extend(redirect_terms(rule, width));
     for (kind, stops) in [("stops", true), ("allows", false)] {
         for (n, tried) in report.tried.iter().filter(|t| t.should_stop == stops).enumerate() {
             let (mark, style, miss) = match (tried.passed(), stops) {
@@ -848,7 +856,7 @@ fn checked(rule: &Rule) -> &'static str {
         "pattern" => "pattern match, on every call",
         "watcher" => "the watcher model",
         "pattern+watcher" => "pattern first, then the watcher model",
-        _ => "nothing (needs match or judge)",
+        _ => "nothing (needs match, judge or remind)",
     }
 }
 
@@ -876,10 +884,7 @@ fn rule_detail(app: &App, width: usize) -> Text<'static> {
     lines.extend(wrapped("applies", &applies, Style::new(), width));
     lines.extend(wrapped("checked", &format!("{checked} · {tools}"), Style::new(), width));
     lines.extend(rule_terms(rule, width));
-    lines.extend(match &rule.redirect {
-        Some(text) => wrapped("redirect", &format!("“{}”", text.trim()), fg(Color::Yellow), width),
-        None => wrapped("redirect", "none: the agent is only told to continue", dim(), width),
-    });
+    lines.extend(redirect_terms(rule, width));
     lines.push(field("on kill", vec![Span::raw(on_kill)]));
     if let Some(line) = app.rules.line_of(&rule.id) {
         lines.push(field("line", vec![Span::raw(line.to_string()), Span::styled("  e to edit", dim())]));
@@ -889,7 +894,11 @@ fn rule_detail(app: &App, width: usize) -> Text<'static> {
     }
     lines.push(Line::raw(""));
     lines.push(Line::styled(
-        "The agent only ever sees the redirect. Match and judge stay with you and the watcher.",
+        if rule.remind.is_some() {
+            "Every agent hears the reminder as it starts work here, and the redirect when it breaks the rule. Match and judge stay with you and the watcher."
+        } else {
+            "The agent only ever sees the redirect. Match and judge stay with you and the watcher."
+        },
         dim(),
     ));
     Text::from(lines)

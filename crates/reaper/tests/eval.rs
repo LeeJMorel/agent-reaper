@@ -107,6 +107,7 @@ fn claude_hooks() -> String {
         ("UserPromptSubmit", None),
         ("PreToolUse", Some("*")),
         ("Stop", None),
+        ("SubagentStart", None),
         ("SubagentStop", None),
         ("Notification", None),
         ("SessionEnd", None),

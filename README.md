@@ -109,7 +109,8 @@ Each rule describes a violation privately and says what to do instead.
 |---|---|
 | `match` | Regexes over the call's arguments: `command` (each command the shell runs, and again with `sudo`, `timeout`, `uv run`, `python -m` and the like taken off, so `^pytest\b` fires on `cd api && uv run pytest` and not on `cat pytest.ini`), `script` (the whole shell command, for a pipe or a loop), `path` (any file read or written), `content` (the text written, never the text an edit replaces), or `"*"` for all of them as sent. Deterministic and instant. |
 | `judge` | A plain-English description, decided by the watcher model. |
-| `redirect` | The only thing the agent ever hears. Write it as an instruction, not a prohibition; `reaper lint` flags redirects that say "don't" or open with "if". After the agent's context is compacted, it hears the redirects it got since your last prompt again. When the watcher judged the call, the redirect ends with the agent's own words it found (`The part to change: "…"`), so in a long file the agent knows which sentence to change. |
+| `remind` | Told to every agent as it starts working where the rule applies, helpers included, and again after its context is compacted. Hearing it costs no strike. Without `match` or `judge`, the watcher checks the agent's calls against it, and without `redirect`, an agent that goes against it hears it again. Phrase it as an instruction, like a redirect. |
+| `redirect` | The only thing the agent ever hears, besides a `remind`. Write it as an instruction, not a prohibition; `reaper lint` flags redirects that say "don't" or open with "if". After the agent's context is compacted, it hears the redirects it got since your last prompt again. When the watcher judged the call, the redirect ends with the agent's own words it found (`The part to change: "…"`), so in a long file the agent knows which sentence to change. |
 | `tools` | Only check these tools. `message` means what the agent says: only rules that list it look at replies, judged by their `text`. |
 | `action: stop` | Terminate on the first violation instead of redirecting. |
 | `strikes` | How many times an agent may break this rule, if not the global `strikes`. |
@@ -120,8 +121,10 @@ Each rule describes a violation privately and says what to do instead.
 Global rules apply everywhere; project rules apply under the paths you list (`*` matches one
 level, `**` any depth). Agents are always kept out of reaper's own files. An agent that
 breaks a rule `strikes` times (3) is stopped; a rule can set its own `strikes`, and breaking
-several adds up. Strikes are never forgotten, and a session whose agents keep breaking rules
-between them is stopped together, until your next prompt.
+several adds up. Strikes are never forgotten, and a session whose agents use up half their
+strikes between them (two agents' worth at least) is stopped together, until your next prompt.
+The team is whoever is working at the time: a subagent counts from its first call until it
+finishes, and one reaper stopped stays counted.
 
 **The watcher** is a small model that judges `judge` rules: a trusted monitor watching a
 larger agent. It can be any OpenAI-compatible endpoint (Ollama, llama.cpp, vLLM, OpenRouter…),
@@ -160,7 +163,9 @@ the agent still only hears the redirect, never the rule. Nor can they open a ses
 run by itself (auto mode and the like), a killed Claude Code carries its work on with a clean
 slate, compacted first where reaper can type `/compact` into it (the editor's, on Linux).
 Otherwise you're told to `/clear` (a fresh session takes over) or `/compact` (it carries on in
-the same chat). pi opens a fresh one by itself.
+the same chat). pi opens a fresh one by itself. A killed Claude Code subagent reports nothing
+back, so reaper tells the agent that started it (or, if that one has finished, the nearest one
+above it), with a brief for a fresh subagent to take its work over.
 Replies are checked differently too:
 pi checks what the agent wrote at the end of every turn and cuts a bad reply, while Claude Code
 checks its final reply when it stops and, if it breaks a rule, keeps it working with the

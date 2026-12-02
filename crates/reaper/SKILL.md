@@ -7,7 +7,7 @@ description: Write a rule for reaper, the guard that stops coding agents from do
 
 reaper checks every command an agent runs and every file it touches against rules its person
 wrote. When an action breaks a rule, reaper stops it and tells the agent the rule's redirect
-instead. The agent never sees the rule itself, only the redirect.
+instead. The agent never sees the rule itself, only the redirect, and its reminder if it has one.
 
 You turn what the person wants, said in their own words, into one rule, written as a YAML
 snippet:
@@ -48,6 +48,11 @@ folder level, `**` any depth).
   watcher). Use it only for meaning a pattern can't see, such as "Connecting to, querying or
   migrating a production database." Describe the action itself, not a rule about it. It needs
   a watcher set up, so say so in `note`.
+- `remind`: an instruction every agent hears as it starts working where the rule applies, at no
+  strike. Use it when the person wants agents told up front how to work ("Write new code in
+  TypeScript."), not only stopped. Without `match` or `judge`, the watcher checks calls against
+  it, so it needs a watcher too; without `redirect`, an agent that goes against it hears it
+  again. Phrase it like a redirect.
 - `tools`: which tools the rule checks. `[bash]` for commands, `[edit, write]` for changing
   files (add `read` to keep agents from reading them too).
 

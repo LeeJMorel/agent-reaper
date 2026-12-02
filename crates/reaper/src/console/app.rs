@@ -904,9 +904,9 @@ pub mod tests {
         let mut app = fixture();
         app.tab = Tab::Rules;
         app.on_key(key(KeyCode::Char('G')));
-        assert_eq!(app.selected_rule().unwrap().1.id, "bridge-schema");
+        assert_eq!(app.selected_rule().unwrap().1.id, "typescript");
         app.on_key(key(KeyCode::PageDown));
-        assert_eq!(app.selected_rule().unwrap().1.id, "bridge-schema");
+        assert_eq!(app.selected_rule().unwrap().1.id, "typescript");
         app.on_key(key(KeyCode::Home));
         assert_eq!(app.selected_rule().unwrap().1.id, "force-push");
     }

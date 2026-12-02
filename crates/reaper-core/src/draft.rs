@@ -655,6 +655,7 @@ fn render(rule: &Rule, dash: usize) -> Vec<String> {
     put("action", rule.action.as_deref().map(scalar));
     put("strikes", rule.strikes.map(|n| n.to_string()));
     put("ask", rule.ask.then(|| "true".to_string()));
+    put("remind", rule.remind.as_deref().map(scalar));
     put("redirect", rule.redirect.as_deref().map(scalar));
     let pad = " ".repeat(dash);
     fields
@@ -802,7 +803,7 @@ note: Assumed every project.
 
         let generated = remove(EXAMPLE_RULES, "generated-code").unwrap();
         assert!(!generated.contains("generated-code") && generated.contains("# `path` is the file"), "{generated}");
-        assert_eq!(parse(&generated).unwrap().projects["my-app"].rules.len(), 2);
+        assert_eq!(parse(&generated).unwrap().projects["my-app"].rules.len(), 3);
 
         let last = remove("rules:\n  - id: a\n    match: { command: x }\nstrikes: 2\n", "a").unwrap();
         assert_eq!(last, "rules: []\nstrikes: 2\n");

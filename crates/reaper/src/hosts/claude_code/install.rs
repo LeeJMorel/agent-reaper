@@ -17,6 +17,8 @@ const EVENTS: &[(&str, Option<&str>)] = &[
     ("UserPromptSubmit", None),
     ("PreToolUse", Some("*")),
     ("Stop", None),
+    // A helper starting: it hears the reminders where it works.
+    ("SubagentStart", None),
     ("SubagentStop", None),
     // "Waiting for your input": idle even when the last turn was interrupted (no `Stop`). And
     // permission prompts, which are the agent asking the human.

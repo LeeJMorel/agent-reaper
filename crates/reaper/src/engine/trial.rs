@@ -26,7 +26,7 @@ const IN_FORCE: Room = Room { free: Some(0), load: Some(f64::INFINITY) };
 pub fn check(draft: &Draft, rules: &str, replacing: bool) -> Report {
     let mut report = if replacing { draft::check_replacing(draft, rules) } else { draft::check(draft, rules) };
     let config = parse(rules).unwrap_or_default();
-    if draft.rule.judge.is_some() {
+    if draft.rule.judged().is_some() {
         let store = Store::default();
         let backend = config.watcher.as_ref().and_then(|w| backend::from_config(w, &store));
         judge(draft, &mut report, backend.as_deref(), &store);
