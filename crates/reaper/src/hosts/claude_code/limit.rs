@@ -202,17 +202,18 @@ mod tests {
 
     #[test]
     fn once_the_limit_resets_the_waiter_says_so_and_leaves() {
-        let Some(head) = crate::hosts::on_path("head").filter(|_| Path::new("/proc/self/fd/0").exists()) else {
+        if !Path::new("/proc/self/fd/0").exists() {
             return;
-        };
+        }
         let dir = std::env::temp_dir().join(format!("reaper-limit-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        // `head -n 1` under Claude Code's name stands in for it: it reads its input and says what it got.
+        // A script under Claude Code's name stands in for it: it reads a line and says what it got.
+        // Builtins only, so it stays the process the waiter knows (and a multicall coreutils, which
+        // goes by the name it's run under, never comes into it).
         let claude = dir.join("claude");
-        std::os::unix::fs::symlink(head, &claude).unwrap();
-        let mut reader =
-            Command::new(&claude).args(["-n", "1"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        fs::write(&claude, "IFS= read -r line\nprintf '%s\\n' \"$line\"\n").unwrap();
+        let mut reader = Command::new("sh").arg(&claude).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let (pid, name) = (reader.id(), process(reader.id()).unwrap().1);
         let (log, note) = (dir.join("s1.jsonl"), dir.join("1.limit.json"));
         let noted = json!({ "session": "s1", "transcript": log }).to_string();
