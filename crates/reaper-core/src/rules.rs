@@ -31,6 +31,7 @@ pub const MUTATING_TOOLS: &[&str] =
 pub type Unknown = BTreeMap<String, IgnoredAny>;
 
 pub const DEFAULT_IDLE: &str = "5m";
+pub const DEFAULT_WORKTREES: &str = "1d";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
@@ -141,6 +142,9 @@ pub struct Reap {
     /// While free memory is below this (`512M`, `2G`), idle sessions are reaped, longest idle
     /// first. Read from /proc/meminfo, so Linux only.
     pub free: Option<String>,
+    /// How long a finished worktree is kept after the last work in it: `12h`, `1d`, or `off`
+    /// (see the engine's `worktrees`).
+    pub worktrees: Option<String>,
     #[serde(flatten)]
     pub unknown: Unknown,
 }
@@ -163,7 +167,7 @@ pub fn size_text(bytes: u64) -> String {
     if bytes >= 1 << 30 { format!("{:.1}G", bytes as f64 / f64::from(1u32 << 30)) } else { format!("{}M", bytes >> 20) }
 }
 
-/// `500ms`, `90s`, `5m`, `1h` in milliseconds. `None` for anything else, zero included.
+/// `500ms`, `90s`, `5m`, `1h`, `1d` in milliseconds. `None` for anything else, zero included.
 pub fn duration_ms(text: &str) -> Option<u64> {
     let text = text.trim();
     let (n, unit) = text.split_at(text.find(|c: char| !c.is_ascii_digit())?);
@@ -172,6 +176,7 @@ pub fn duration_ms(text: &str) -> Option<u64> {
         "s" => 1000,
         "m" => 60_000,
         "h" => 3_600_000,
+        "d" => 86_400_000,
         _ => return None,
     };
     n.parse::<u64>().ok().filter(|&n| n > 0)?.checked_mul(scale)
@@ -439,6 +444,16 @@ impl Config {
         self.reap.as_ref().and_then(|r| r.free.as_deref()).and_then(size_bytes)
     }
 
+    pub fn worktrees(&self) -> &str {
+        self.reap.as_ref().and_then(|r| r.worktrees.as_deref()).unwrap_or(DEFAULT_WORKTREES)
+    }
+
+    /// How long a finished worktree is kept after the last work in it, in ms. `None` when off,
+    /// or when the setting isn't a duration (lint reports it): an unreadable setting never removes.
+    pub fn reap_worktrees_ms(&self) -> Option<u64> {
+        duration_ms(self.worktrees())
+    }
+
     /// Whether idle sessions are reaped at all: after a while, or to make room.
     pub fn reaps(&self) -> bool {
         self.idle() == "auto"
@@ -461,7 +476,7 @@ impl Config {
         if let Some(w) = &self.watcher {
             out.insert("watcher".into(), w.to_json());
         }
-        let mut reap = json!({ "idle": self.idle() });
+        let mut reap = json!({ "idle": self.idle(), "worktrees": self.worktrees() });
         if let Some(r) = &self.reap {
             put(reap.as_object_mut().expect("an object"), "live", r.live);
             put(reap.as_object_mut().expect("an object"), "free", r.free.clone());
@@ -661,7 +676,7 @@ projects:
                     "timeoutMs": 500,
                     "fallback": [{ "baseURL": "http://localhost:8080/v1", "model": "n" }]
                 },
-                "reap": { "idle": "5m" },
+                "reap": { "idle": "5m", "worktrees": "1d" },
                 "strikes": 3,
                 "repeats": 5,
                 "rules": [{ "id": "push", "tools": ["bash"], "match": { "command": "git push -f" }, "redirect": "Open a PR." }],
@@ -670,7 +685,7 @@ projects:
         );
         assert_eq!(
             parse("").unwrap().to_json(),
-            json!({ "reap": { "idle": "5m" }, "strikes": 3, "repeats": 5, "rules": [], "projects": {} })
+            json!({ "reap": { "idle": "5m", "worktrees": "1d" }, "strikes": 3, "repeats": 5, "rules": [], "projects": {} })
         );
     }
 
@@ -686,7 +701,7 @@ projects:
 
         let crowded = parse("reap: { live: 4, free: 2G }").unwrap();
         assert_eq!((crowded.reap_live(), crowded.reap_free()), (Some(4), Some(2 << 30)));
-        assert_eq!(crowded.to_json()["reap"], json!({ "idle": "5m", "live": 4, "free": "2G" }));
+        assert_eq!(crowded.to_json()["reap"], json!({ "idle": "5m", "worktrees": "1d", "live": 4, "free": "2G" }));
         assert_eq!(parse("").unwrap().reap_live(), None, "no cap unless asked");
         assert_eq!(size_bytes("512MiB"), Some(512 << 20));
         for bad in ["2", "2T", "0G", "lots"] {
@@ -694,6 +709,15 @@ projects:
         }
         assert_eq!(duration_ms("m"), None);
         assert_eq!(duration_ms(&format!("{}h", u64::MAX)), None, "overflow is not a duration");
+    }
+
+    #[test]
+    fn finished_worktrees_go_a_day_after_the_last_work_unless_turned_off() {
+        assert_eq!(parse("").unwrap().reap_worktrees_ms(), Some(86_400_000), "on by default");
+        assert_eq!(parse("reap: { worktrees: 12h }").unwrap().reap_worktrees_ms(), Some(43_200_000));
+        for never in ["off", "0d", "soon"] {
+            assert_eq!(parse(&format!("reap: {{ worktrees: {never} }}")).unwrap().reap_worktrees_ms(), None, "{never}");
+        }
     }
 
     #[test]

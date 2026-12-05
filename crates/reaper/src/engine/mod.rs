@@ -10,6 +10,7 @@ pub mod store;
 pub mod trial;
 mod vcs;
 pub mod watcher;
+mod worktrees;
 
 pub use handoff::{CARRY_ON, Helper};
 
@@ -40,6 +41,8 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(8);
 const CLAUDE_CODE_TIMEOUT: Duration = Duration::from_secs(15);
 /// A warmup is on nobody's path, so a model may take this long to load for it.
 const WARM_TIMEOUT: Duration = Duration::from_secs(60);
+/// A repository's worktrees are looked over this often at most.
+const TIDY_EVERY: Duration = Duration::from_secs(3600);
 
 pub struct Check {
     pub host: String,
@@ -438,6 +441,21 @@ impl Engine {
         }
     }
 
+    /// Removes the finished worktrees of the repository `dir` is in (see `worktrees`), each logged
+    /// for the session `agent` working there. At most hourly for a repository, and only where
+    /// nobody waits: it runs git, which can take seconds.
+    pub fn tidy(&self, host: &str, agent: &str, dir: &Path) {
+        let Some(quiet) = self.config.reap_worktrees_ms().filter(|_| dir.is_absolute()) else { return };
+        let Some(repository) = worktrees::repository(dir) else { return };
+        if !self.store.due(&repository.to_string_lossy(), TIDY_EVERY) {
+            return;
+        }
+        for removed in worktrees::tidy(&repository, dir, Duration::from_millis(quiet)) {
+            let path = removed.path.to_string_lossy();
+            self.event(host, agent, "worktree.removed", json!({ "path": path, "branch": removed.branch }));
+        }
+    }
+
     /// Whether this call repeats the agent's last call that did something for the
     /// `repeats`-th time in a row. Looking around in between (reads, searches) doesn't
     /// count: running the same command again with nothing changed is how an agent goes in
@@ -768,6 +786,19 @@ pub mod tests {
                 .map(|l| serde_json::from_str::<Value>(l).unwrap()["type"].as_str().unwrap().to_string())
                 .collect()
         }
+    }
+
+    /// `git` for setting a repository up: none of the person's own config, hooks or signing.
+    pub fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
 
     pub fn call(tool: &str, args: Value) -> Check {

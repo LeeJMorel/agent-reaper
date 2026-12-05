@@ -258,6 +258,14 @@ pub fn lint(config: &Config) -> Vec<Issue> {
                 ),
             );
         }
+        if let Some(worktrees) = reap.worktrees.as_deref().filter(|w| *w != "off" && duration_ms(w).is_none()) {
+            l.push(
+                Level::Error,
+                None,
+                None,
+                format!("reap.worktrees `{worktrees}` is not a duration like 12h or 1d (or off); worktrees are kept"),
+            );
+        }
         if reap.live == Some(0) {
             l.push(
                 Level::Error,
@@ -358,7 +366,7 @@ rules:
             &parse(
                 r#"
 watcher: { kind: openia, model: m, timeout: 5, fallback: [{ model: n, onError: kill }, { kind: claude-code }] }
-reap: { idle: 5 minutes, after: 1, live: 0, free: lots }
+reap: { idle: 5 minutes, after: 1, live: 0, free: lots, worktrees: soon }
 repeats: 1
 rule: []
 projects:
@@ -384,6 +392,7 @@ projects:
             "`onError` in watcher fallback 1 is ignored: the top watcher's applies",
             "reap.idle `5 minutes` is not a duration like 90s, 5m or 1h (or auto, or off); idle sessions are kept",
             "unknown reap key `after` is ignored",
+            "reap.worktrees `soon` is not a duration like 12h or 1d (or off); worktrees are kept",
             "reap.live is 0: keep at least one session running, or leave it out",
             "reap.free `lots` is not a size like 512M or 2G",
             "repeats: 1 would stop every call; use 2 or more, or 0 for off",

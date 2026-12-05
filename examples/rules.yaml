@@ -40,6 +40,9 @@ reap:
   # When room is short, idle sessions go sooner, longest idle first; working ones never.
   # live: 4      # at most this many sessions running
   # free: 2G     # while free memory is below this (Linux)
+  # Worktrees agents leave behind go once their branch is merged, nothing in them is
+  # uncommitted or running, and nobody has worked in them for this long. Branches stay.
+  # worktrees: 1d
 
 # Rules for every project.
 rules:

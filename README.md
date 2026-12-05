@@ -191,6 +191,7 @@ reap:
   idle: 5m    # or 90s, 1h, off, auto
   live: 4     # at most 4 sessions running; a fifth evicts the longest idle
   free: 2G    # while free memory is below 2G, evict the longest idle (Linux)
+  worktrees: 1d   # or 12h, off
 ```
 
 Under pressure (`live`, `free`, both off unless set), the least recently active idle session
@@ -198,6 +199,12 @@ goes first and a working session never does; the one chosen confirms it is still
 it goes. `idle: auto` picks the timeout with the least expected cost over your own waits in
 the event log: each idle minute held, against each return that would find its session gone,
 with a resume counted as costing 10 idle minutes.
+
+Agents leave worktrees behind too. When you ask a session for something, reaper looks over
+the worktrees of its repository, at most once an hour, and removes each one whose branch is
+merged, with nothing uncommitted or running in it and no work in it for a day (`worktrees`).
+`git worktree remove` keeps the branch, so `git worktree add` brings it back. A worktree you
+lock (`git worktree lock`) stays.
 
 ## Try it
 

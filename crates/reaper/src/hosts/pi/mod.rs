@@ -8,7 +8,8 @@
 //!       | {"kind":"confirm","change":…}, for the person to allow: the call changes reaper itself
 //!       (plus "problem" when the rules on disk can't be used)
 //!   {"op":"warm","host":…,"agent":…,"dir":…,"goal":…}  → {"ok":true}, once the watcher has
-//!     the session's prefix: the human asked for something, so the prompt is logged too
+//!     the session's prefix: the human asked for something, so the prompt is logged too, and
+//!     the finished worktrees of the repository it's in are removed
 //!   {"op":"compacted","host":…,"agent":…,"dir":…}  → {"ok":true,"restate"?:…}, the reminders
 //!     where it works and what reaper told the agent since the human's last prompt, for it to
 //!     hear again now that its context was compacted
@@ -163,7 +164,10 @@ pub fn reply(engine: &Engine, request: &Value) -> Value {
                 let prompt: String = prompt.chars().take(MAX_PROMPT).collect();
                 engine.event(host, agent, "agent.prompted", json!({ "prompt": prompt }));
             }
-            engine.warm(&PathBuf::from(text(request, "dir")), &goal);
+            let dir = PathBuf::from(text(request, "dir"));
+            engine.warm(&dir, &goal);
+            // Nobody waits for this either.
+            engine.tidy(host, &text(request, "agent"), &dir);
             json!({ "ok": true })
         }
         Some("compacted") => {

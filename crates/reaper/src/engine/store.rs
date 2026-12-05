@@ -331,6 +331,17 @@ impl Store {
     pub fn good_rules(&self) -> Option<String> {
         fs::read_to_string(self.good_rules_path()).ok()
     }
+
+    /// Whether it's time to do `what` again, done at most once each `every`: saying yes counts
+    /// as doing it. No when that can't be noted, so a broken cache never makes it run each time.
+    pub fn due(&self, what: &str, every: Duration) -> bool {
+        let path = self.cache.join("due").join(super::prefix::hash(&[what]));
+        let age = fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if age.is_some_and(|age| age < every) {
+            return false;
+        }
+        fs::create_dir_all(path.parent().expect("due dir")).and_then(|()| fs::write(&path, what)).is_ok()
+    }
 }
 
 #[cfg(test)]
@@ -377,6 +388,16 @@ mod tests {
         File::options().write(true).open(&file).unwrap().set_modified(old).unwrap();
         assert!(store.live().is_empty());
         assert!(!file.exists() && !mark.exists());
+    }
+
+    #[test]
+    fn what_is_due_comes_round_once_each_while() {
+        let store = Store::at(&scratch("due"));
+        let hour = Duration::from_secs(3600);
+        assert!(store.due("/repo/.git", hour));
+        assert!(!store.due("/repo/.git", hour), "done within the hour");
+        assert!(store.due("/other/.git", hour), "each thing on its own");
+        assert!(store.due("/repo/.git", Duration::ZERO));
     }
 
     #[test]

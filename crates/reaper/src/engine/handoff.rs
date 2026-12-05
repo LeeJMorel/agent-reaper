@@ -323,7 +323,7 @@ mod tests {
 
     use super::*;
     use crate::engine::Decision;
-    use crate::engine::tests::{Sandbox, call};
+    use crate::engine::tests::{Sandbox, call, git};
 
     /// Where the test calls work: no checkout of any kind.
     const WORK: &str = "/work";
@@ -373,19 +373,6 @@ Check where the work stands, then finish it. Open a pull request."
         assert!(!engine.prompted("test", "s2", &format!("{text}\n")));
         assert_eq!(engine.store.session("test", "s2").prompts.len(), 2);
         assert_eq!(engine.store.session("test", "s2").changed.len(), 2);
-    }
-
-    /// `git` for setting a repository up: none of the person's own config, hooks or signing.
-    fn git(dir: &Path, args: &[&str]) {
-        let out = std::process::Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
-            .args(args)
-            .current_dir(dir)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
 
     #[test]
