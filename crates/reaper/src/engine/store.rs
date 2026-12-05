@@ -204,6 +204,12 @@ impl Store {
         self.state.join("runs").join(format!("{pid}.handoff"))
     }
 
+    /// Where the hooks of the agent process `pid` tell the waiter beside it which session to
+    /// carry on once its usage limit resets (see `hosts::claude_code::limit`).
+    pub fn limit_note(&self, pid: u32) -> PathBuf {
+        self.state.join("runs").join(format!("{pid}.limit.json"))
+    }
+
     /// Lists a session that can be reaped, as idle since `now`. Returns its file and where its
     /// mark would go, for the session to keep.
     pub fn register(&self, host: &str, session: &str, now: i64) -> io::Result<(PathBuf, PathBuf)> {

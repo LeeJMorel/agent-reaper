@@ -43,6 +43,7 @@ run by pi's extension and Claude Code's hooks, not by hand:
   reaper engine                  one JSON request on stdin (the pi extension, and reaper itself)
   reaper hook claude-code        one Claude Code hook event on stdin
   reaper watch claude-code PID   reaps the Claude Code session PID when it sits idle (its hook starts this)
+  reaper wait claude-code PID    carries the session PID on once its usage limit resets (its hook starts this)
 
 console options:
   --rules FILE    rules file (default {rules})
@@ -75,6 +76,7 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("run") => hosts::pi::run::launch(&args[1..]),
         Some("watch") => hosts::claude_code::watch::run(&args[1..]),
+        Some("wait") => hosts::claude_code::limit::run(&args[1..]),
         Some("engine") => engine(),
         Some("hook") => hook(&args[1..]),
         Some(command @ ("install" | "uninstall")) => {

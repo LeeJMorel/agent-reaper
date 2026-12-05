@@ -62,6 +62,13 @@ mod tests {
     }
 
     #[test]
+    fn it_carries_a_session_on_after_its_usage_limit_with_the_line_the_engine_knows_as_reapers() {
+        let (_, source) = embedded::FILES.iter().find(|(path, _)| *path == ENTRY).expect("embedded");
+        let line = format!("{:?}", crate::engine::LIMIT_RESET);
+        assert!(String::from_utf8_lossy(source).contains(&line), "{ENTRY} should say {line}");
+    }
+
+    #[test]
     fn the_extension_needs_no_npm_packages() {
         // pi's standalone binary resolves only its own modules, node: built-ins, and relative files.
         let allowed =

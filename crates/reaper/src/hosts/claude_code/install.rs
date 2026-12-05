@@ -17,6 +17,8 @@ const EVENTS: &[(&str, Option<&str>)] = &[
     ("UserPromptSubmit", None),
     ("PreToolUse", Some("*")),
     ("Stop", None),
+    // Instead of `Stop` when an API error ended the turn: a usage limit, say.
+    ("StopFailure", None),
     // A helper starting: it hears the reminders where it works.
     ("SubagentStart", None),
     ("SubagentStop", None),

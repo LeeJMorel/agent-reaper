@@ -6,6 +6,7 @@
 
 mod inject;
 pub mod install;
+pub mod limit;
 pub mod watch;
 
 use std::fs;
@@ -17,7 +18,7 @@ use serde_json::{Value, json};
 use reaper_core::events::written;
 use reaper_core::rules::MESSAGE;
 
-use crate::engine::{ASKED, CARRY_ON, Check, Decision, Engine, FOR_THE_PERSON, Helper, asked_in, stopped};
+use crate::engine::{ASKED, CARRY_ON, Check, Decision, Engine, FOR_THE_PERSON, Helper, asked_in, by_reaper, stopped};
 
 pub const HOST: &str = "claude-code";
 
@@ -69,6 +70,11 @@ enum Ending {
 /// `sdk-…` by a script.
 fn entrypoint() -> String {
     std::env::var("CLAUDE_CODE_ENTRYPOINT").unwrap_or_default()
+}
+
+/// Someone works with this Claude Code, in a terminal or an editor, rather than a script.
+fn attended(entrypoint: &str) -> bool {
+    !entrypoint.is_empty() && !entrypoint.starts_with("sdk")
 }
 
 /// The session a `/clear` just ended in this Claude Code, if its work waits to be taken over.
@@ -249,8 +255,9 @@ fn final_reply(path: &str) -> Option<String> {
 /// hook hands it to a `reaper engine` it doesn't wait for: Claude Code waits on the hook.
 pub fn warm_request(event: &Value) -> Option<Value> {
     (event["hook_event_name"] == "UserPromptSubmit").then_some(())?;
-    // A background helper reporting back sets no goal.
-    let (agent, goal) = (event["session_id"].as_str()?, event["prompt"].as_str().filter(|p| written(p).is_some())?);
+    // A background helper reporting back sets no goal, nor does reaper setting a session going.
+    let prompt = event["prompt"].as_str().filter(|p| written(p).is_some_and(|said| !by_reaper(said)));
+    let (agent, goal) = (event["session_id"].as_str()?, prompt?);
     Some(json!({ "op": "warm", "host": HOST, "agent": agent, "dir": event["cwd"], "goal": goal }))
 }
 
@@ -271,7 +278,7 @@ pub fn supervisor_state(event: &Value, previous: Option<&Value>, now: i64) -> Op
     let waiting = event["notification_type"] == "idle_prompt"
         || event["message"].as_str().is_some_and(|m| m.contains("waiting for your input"));
     let idle_since = match event["hook_event_name"].as_str()? {
-        "SessionStart" | "Stop" => Some(now),
+        "SessionStart" | "Stop" | "StopFailure" => Some(now),
         "UserPromptSubmit" | "PreToolUse" => None,
         "Notification" if waiting => Some(was_idle.unwrap_or(now)),
         _ => return None,
@@ -379,8 +386,7 @@ fn reply_in(engine: &Engine, event: &Value, entrypoint: &str) -> Option<Value> {
         } else {
             "strikes"
         };
-        let attended = !entrypoint.is_empty() && !entrypoint.starts_with("sdk");
-        let main = agent == session && attended;
+        let main = agent == session && attended(entrypoint);
         let mut fields = json!({ "rule": rule, "reason": reason });
         // A stopped helper reports nothing back: the agent that started it hears from reaper.
         if agent != session {
@@ -430,6 +436,9 @@ fn reply_in(engine: &Engine, event: &Value, entrypoint: &str) -> Option<Value> {
 
     match event["hook_event_name"].as_str()? {
         "SessionStart" => {
+            if let Some(pid) = claude_pid() {
+                limit::started(&engine.store, pid, session);
+            }
             // A resumed session is announced again: it may have been reaped meanwhile.
             if event["source"] == "resume" {
                 let _ = engine.store.update(HOST, agent, |s| s.announced = false);
@@ -489,14 +498,11 @@ fn reply_in(engine: &Engine, event: &Value, entrypoint: &str) -> Option<Value> {
         // A helper starts with none of the session's context: it hears the reminders itself.
         "SubagentStart" => engine.remind(&dir).map(|told| context("SubagentStart", &told)),
         "UserPromptSubmit" => {
-            // A background helper reporting back isn't the human: the task, and a stop that
-            // lasts until they speak, stay as they were.
+            // A background helper reporting back isn't the human, nor is reaper setting a session
+            // going again: the task, and a stop that lasts until they speak, stay as they were.
             let prompt = event["prompt"].as_str().unwrap_or_default();
-            if written(prompt).is_some() {
-                // reaper's own line, setting a compacted session going again, isn't the task.
-                if prompt.trim() != CARRY_ON {
-                    let _ = engine.store.update(HOST, session, |s| s.goal = Some(prompt.to_string()));
-                }
+            if written(prompt).is_some_and(|said| !by_reaper(said)) {
+                let _ = engine.store.update(HOST, session, |s| s.goal = Some(prompt.to_string()));
                 engine.restart(HOST, session);
                 // Before its first call: the prompt itself is kept by an engine nobody waits for.
                 engine.revive(HOST, session);
@@ -604,6 +610,19 @@ fn reply_in(engine: &Engine, event: &Value, entrypoint: &str) -> Option<Value> {
                 },
             }
         }
+        // In place of `Stop`, when an API error ended the turn. One the usage limit ended carries
+        // on by itself once the limit resets, where reaper can type into it.
+        "StopFailure" => {
+            engine.event(HOST, agent, "agent.idle", json!({}));
+            if event["error"] == "rate_limit"
+                && agent == session
+                && attended(entrypoint)
+                && let (Some(pid), Some(transcript)) = (claude_pid(), event["transcript_path"].as_str())
+            {
+                limit::start(&engine.store, pid, session, transcript);
+            }
+            None
+        }
         // Announced first: a subagent that never used a tool would otherwise pass for a session.
         "SubagentStop" => {
             announce(None, None);
@@ -640,6 +659,7 @@ fn reply_in(engine: &Engine, event: &Value, entrypoint: &str) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::LIMIT_RESET;
     use crate::engine::tests::Sandbox;
 
     const RULES: &str = "strikes: 2\nrules: [{ id: no-prod, tools: [bash], match: { command: prod }, redirect: Use the staging database. }]";
@@ -935,7 +955,14 @@ mod tests {
             &json!({ "hook_event_name": "UserPromptSubmit", "session_id": "s1", "cwd": "/w", "prompt": "fix the tests" }),
         );
         reply(&engine, &pre_tool_use("ls"));
-        assert_eq!(engine.store.session(HOST, "s1").goal.as_deref(), Some("fix the tests"));
+        let carried_on =
+            json!({ "hook_event_name": "UserPromptSubmit", "session_id": "s1", "cwd": "/w", "prompt": LIMIT_RESET });
+        reply(&engine, &carried_on);
+        assert_eq!(
+            engine.store.session(HOST, "s1").goal.as_deref(),
+            Some("fix the tests"),
+            "reaper's line isn't the task"
+        );
         assert_eq!(sandbox.events().iter().filter(|e| *e == "agent.spawned").count(), 1);
         let resumed = json!({ "hook_event_name": "SessionStart", "session_id": "s1", "cwd": "/w", "source": "resume" });
         reply(&engine, &resumed);
@@ -959,6 +986,10 @@ mod tests {
         assert_eq!(call("a", "psql prod").unwrap()["continue"], false, "a goes alone");
         assert_eq!(call("b", "psql prod").unwrap()["continue"], false, "b takes everyone with it");
         assert_eq!(call("s1", "ls").unwrap()["continue"], false, "the main agent too, on its next try");
+        let carried_on =
+            json!({ "hook_event_name": "UserPromptSubmit", "session_id": "s1", "cwd": "/w", "prompt": LIMIT_RESET });
+        reply(&engine, &carried_on);
+        assert!(engine.store.session(HOST, "s1").team.stopped.is_some(), "reaper carrying it on isn't the human");
         let prompt =
             json!({ "hook_event_name": "UserPromptSubmit", "session_id": "s1", "cwd": "/w", "prompt": "again" });
         reply(&engine, &prompt);
@@ -1184,6 +1215,22 @@ mod tests {
             Some(json!({ "op": "warm", "host": HOST, "agent": "s1", "dir": "/w", "goal": "fix the tests" }))
         );
         assert_eq!(warm_request(&pre_tool_use("ls")), None);
+        let carried_on =
+            json!({ "hook_event_name": "UserPromptSubmit", "session_id": "s1", "cwd": "/w", "prompt": LIMIT_RESET });
+        assert_eq!(warm_request(&carried_on), None, "reaper's own line sets no goal");
+    }
+
+    #[test]
+    fn a_turn_an_api_error_ended_is_over_as_any_other() {
+        let sandbox = Sandbox::new("cc-limit");
+        let engine = sandbox.engine(RULES);
+        let limited = json!({
+            "hook_event_name": "StopFailure", "session_id": "s1", "cwd": "/w", "error": "rate_limit",
+            "last_assistant_message": "You've hit your 5-hour limit · resets 1:50am (America/Los_Angeles)",
+        });
+        // Run by a script, which carries on as it sees fit: reaper only notes it.
+        assert_eq!(reply_in(&engine, &limited, "sdk-ts"), None);
+        assert_eq!(sandbox.events(), ["agent.idle"]);
     }
 
     #[test]
@@ -1195,6 +1242,10 @@ mod tests {
         };
         let idle = |state: Option<Value>| state.map(|s| s["idleSince"].clone());
         assert_eq!(idle(supervisor_state(&at("Stop", json!({})), None, 5)), Some(json!(5)));
+        assert_eq!(
+            idle(supervisor_state(&at("StopFailure", json!({ "error": "rate_limit" })), None, 5)),
+            Some(json!(5))
+        );
         assert_eq!(idle(supervisor_state(&at("UserPromptSubmit", json!({})), None, 5)), Some(Value::Null));
         assert_eq!(idle(supervisor_state(&at("PreToolUse", json!({ "agent_id": "sub" })), None, 5)), Some(Value::Null));
         assert_eq!(supervisor_state(&at("SubagentStop", json!({})), None, 5), None);

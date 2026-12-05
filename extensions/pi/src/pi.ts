@@ -28,6 +28,9 @@ import type { ExtensionAPI, ExtensionContext, SessionBoundaryDraft } from "@eare
  *                 starts on what the engine hands it (the human's prompts, the files changed,
  *                 and the stopping rule's redirect). Session replacement is only for commands,
  *                 so it goes through one.
+ *   7. limit    — a run the provider turned away for longer than pi waits (a usage limit) is
+ *                 carried on once that wait is over, unless someone carried it on first. Until
+ *                 then the session isn't reaped for sitting idle, though it may still make room.
  *
  * What the agent says is checked too, at the end of each turn, by rules that list `message`
  * among their tools: a reply that breaks one is cut and redirected the same way.
@@ -71,6 +74,13 @@ const AFTER = "reaper.after"
 const TAKE_OVER = "reaper-take-over"
 /** What an agent hears when it would change reaper and nobody can be asked (as the engine's). */
 const FOR_THE_PERSON = "Changing what reaper guards is the person's to do. Ask them to run it themselves."
+/** What reaper says to a session once the usage limit it stopped at has reset (the engine's
+ *  `LIMIT_RESET`, which it knows isn't the human's prompt). */
+export const LIMIT_RESET = "The usage limit has reset. Carry on with the work above."
+/** After the wait the provider asked for, before carrying on: its clock may be behind this one. */
+const LIMIT_MARGIN = 60_000
+/** The longest a timer waits. */
+const LONGEST_TIMER = 2 ** 31 - 1
 
 /** Filled in by `reaper install pi` in the copy it puts where pi finds extensions. */
 const INSTALLED = undefined as { bin: string } | undefined
@@ -148,6 +158,18 @@ export function cutDrafts(
   return drafts
 }
 
+/** When a run the provider turned away for a while (a usage limit, say) can go again, in ms since
+ *  the epoch: the wait it asked for, as pi words it, from the request. Undefined for any other end. */
+export function limitLifts(message: unknown): number | undefined {
+  const m = message as { role?: string; stopReason?: string; errorMessage?: string; timestamp?: number } | undefined
+  if (m?.role !== "assistant" || m.stopReason !== "error" || !m.errorMessage || !m.timestamp) return undefined
+  const seconds = /Server requested (\d+)s retry delay/.exec(m.errorMessage)?.[1]
+  const minutes = /Try again in ~(\d+) min/.exec(m.errorMessage)?.[1]
+  if (seconds) return m.timestamp + Number(seconds) * 1000
+  if (minutes) return m.timestamp + Number(minutes) * 60_000
+  return undefined
+}
+
 export function spoken(message: object): string {
   const raw = "content" in message ? message.content : undefined
   if (typeof raw === "string") return raw.trim()
@@ -188,6 +210,8 @@ export function reaper(ask: Ask = askReaper) {
     let live: { file: string; mark: string } | undefined
     /** What this session is reminded of before its first run, from the engine. */
     let remind: string | undefined
+    /** Set while the session waits out a usage limit, to carry it on once the limit resets. */
+    let limitTimer: ReturnType<typeof setTimeout> | undefined
     let heartbeat: ReturnType<typeof setInterval> | undefined
     let stopListening: (() => void) | undefined
 
@@ -240,7 +264,7 @@ export function reaper(ask: Ask = askReaper) {
     function arm(ctx: ExtensionContext) {
       clearTimeout(reapTimer)
       reapTimer = undefined
-      if (!reapAfter || ctx.mode !== "tui" || idleSince === undefined) return
+      if (!reapAfter || ctx.mode !== "tui" || idleSince === undefined || limitTimer) return
       reapTimer = setTimeout(() => reapIdle(ctx, "idle"), Math.max(0, idleSince + reapAfter - Date.now()))
       reapTimer.unref?.() // the countdown never keeps pi running by itself
     }
@@ -256,6 +280,32 @@ export function reaper(ask: Ask = askReaper) {
       keepLive()
       clearTimeout(reapTimer)
       reapTimer = undefined
+    }
+
+    /** The latest message in the session, and its entry. */
+    function latest(ctx: ExtensionContext) {
+      const branch = ctx.sessionManager.getBranch()
+      for (let i = branch.length - 1; i >= 0; i--) if (branch[i]!.type === "message") return branch[i]
+      return undefined
+    }
+
+    /** A run the provider turned away until later carries on then, as if someone had asked
+     *  again. Not when someone did first, or the session is busy then. */
+    function waitOutLimit(ctx: ExtensionContext) {
+      clearTimeout(limitTimer)
+      limitTimer = undefined
+      const stopped = latest(ctx)
+      const lifts = ctx.mode === "tui" && stopped?.type === "message" ? limitLifts(stopped.message) : undefined
+      if (lifts === undefined) return
+      const wait = Math.max(0, lifts + LIMIT_MARGIN - Date.now())
+      if (wait > LONGEST_TIMER) return
+      limitTimer = setTimeout(() => {
+        limitTimer = undefined
+        if (latest(ctx)?.id === stopped?.id && ctx.isIdle() && !ctx.hasPendingMessages() && dialogs === 0)
+          pi.sendUserMessage(LIMIT_RESET)
+        else arm(ctx)
+      }, wait)
+      limitTimer.unref?.() // never keeps pi running by itself
     }
 
     /** Checks and shuts down in one go, so nothing typed can slip in between. A session
@@ -303,7 +353,7 @@ export function reaper(ask: Ask = askReaper) {
     // and this task now, while the agent's own model call runs. The console shows the prompt.
     // Its first run starts with the reminders, once: a resumed session has them already.
     pi.on("before_agent_start", async (event, ctx) => {
-      if (event.messageType !== "user") return
+      if (event.messageType !== "user" || event.prompt === LIMIT_RESET) return
       tell({ op: "warm", host: HOST, agent: await agent(ctx), dir: ctx.cwd, goal: event.prompt })
       const reminded = ctx.sessionManager
         .getBranch()
@@ -325,6 +375,7 @@ export function reaper(ask: Ask = askReaper) {
 
     pi.on("session_shutdown", async (event, ctx) => {
       clearTimeout(reapTimer)
+      clearTimeout(limitTimer)
       clearInterval(heartbeat)
       stopListening?.()
       if (live) for (const path of [live.file, live.mark]) rmSync(path, { force: true })
@@ -466,6 +517,7 @@ export function reaper(ask: Ask = askReaper) {
       }
       const reply = await emit(ctx, await agent(ctx), "agent.idle")
       reapAfter = reply?.reapAfterMs
+      waitOutLimit(ctx)
       if (idleSince !== undefined) arm(ctx)
       // Stopped, with nothing else coming: the fresh session opens once pi is done settling.
       if (handoff && ctx.isIdle() && !ctx.hasPendingMessages())

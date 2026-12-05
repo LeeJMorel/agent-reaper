@@ -186,6 +186,11 @@ while idle, so its hook leaves a small watcher beside each terminal session, whi
 evict it while a shell is still running under it (a dev server, a build). Sessions in an
 editor or run with `-p` are left alone. The console shows evicted sessions as `◌ reaped`.
 
+A session that stopped at its usage limit ("You've hit your 5-hour limit") carries on by
+itself once the limit resets, unless someone carried it on first: pi when the provider says how
+long to wait, and Claude Code where reaper can type into it (the editor's, on Linux). A pi
+session waiting on its limit isn't evicted for sitting idle.
+
 ```yaml
 reap:
   idle: 5m    # or 90s, 1h, off, auto

@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { describe, test } from "node:test"
-import { askReaper, cutDrafts } from "../src/pi.ts"
+import { askReaper, cutDrafts, limitLifts } from "../src/pi.ts"
 
 /** Built by `npm test` (pretest): the same binary `reaper run` uses. */
 process.env.REAPER_BIN ??= path.resolve(import.meta.dirname, "../../../target/debug/reaper")
@@ -47,6 +47,27 @@ describe("history cut", () => {
       { type: "context_edit", targetId: "m1", replacement: { content: [{ type: "toolCall", id: "ok" }] } },
       { type: "context_edit", targetId: "r-bad", replacement: null },
     ])
+  })
+})
+
+describe("usage limits", () => {
+  const failed = (errorMessage: string) => ({ role: "assistant", stopReason: "error", errorMessage, timestamp: 1_000 })
+
+  test("a run turned away for longer than pi waits can go again once that wait is over", () => {
+    const anthropic = "Server requested 9000s retry delay (max: 60s). 429 rate_limit_error"
+    assert.equal(limitLifts(failed(anthropic)), 1_000 + 9_000_000)
+    assert.equal(
+      limitLifts(failed("You have hit your ChatGPT usage limit (plus plan). Try again in ~42 min.")),
+      1_000 + 2_520_000,
+    )
+  })
+
+  test("any other end of a run is no limit", () => {
+    assert.equal(limitLifts(failed("You have hit your ChatGPT usage limit (plus plan).")), undefined, "no time given")
+    assert.equal(limitLifts(failed("insufficient_quota")), undefined)
+    assert.equal(limitLifts({ ...failed("Try again in ~5 min."), stopReason: "aborted" }), undefined)
+    assert.equal(limitLifts({ role: "user", content: "Server requested 90s retry delay" }), undefined)
+    assert.equal(limitLifts(undefined), undefined)
   })
 })
 

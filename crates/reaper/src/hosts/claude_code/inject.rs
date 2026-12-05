@@ -1,5 +1,6 @@
 //! Typing into a Claude Code from outside it, for what its hooks can't do: compacting a session
-//! reaper stopped, and setting it going again, when nobody is there to (auto mode and the like).
+//! reaper stopped, and setting it going again, when nobody is there to (auto mode and the like),
+//! or once the usage limit it stopped at has reset (see `limit`).
 //! A Claude Code that a program drives (the editor's extension, an app) reads JSON lines from a
 //! pipe, and on Linux another process may add a line to it, the way that program would. Claude
 //! Code doesn't offer this, so an update could stop it working; then nothing is sent, and the
@@ -17,17 +18,29 @@ pub fn send(pid: u32, text: &str) -> bool {
     claude(pid) && write_line(pid, text)
 }
 
+/// Whether `send` can reach the Claude Code `pid`, without sending anything.
+pub fn reachable(pid: u32) -> bool {
+    claude(pid) && piped(pid)
+}
+
 /// Only ever into Claude Code: never into a launcher, a shell, or whatever else ran the hook.
 fn claude(pid: u32) -> bool {
     fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|argv| String::from_utf8_lossy(&argv).contains("claude"))
 }
 
+fn piped(pid: u32) -> bool {
+    fs::read_link(format!("/proc/{pid}/fd/0")).is_ok_and(|p| p.to_string_lossy().starts_with("pipe:"))
+}
+
 fn write_line(pid: u32, text: &str) -> bool {
-    let input = format!("/proc/{pid}/fd/0");
-    let piped = fs::read_link(&input).is_ok_and(|p| p.to_string_lossy().starts_with("pipe:"));
     // One write, short of what a pipe takes in one piece, so it never lands inside another line.
     let line = format!("{}\n", json!({ "type": "user", "message": { "role": "user", "content": text } }));
-    piped && OpenOptions::new().write(true).open(&input).and_then(|mut pipe| pipe.write_all(line.as_bytes())).is_ok()
+    piped(pid)
+        && OpenOptions::new()
+            .write(true)
+            .open(format!("/proc/{pid}/fd/0"))
+            .and_then(|mut pipe| pipe.write_all(line.as_bytes()))
+            .is_ok()
 }
 
 #[cfg(test)]

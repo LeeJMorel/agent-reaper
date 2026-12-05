@@ -20,6 +20,14 @@ use super::{Check, DEFAULT_REDIRECT, Engine, FULL, loop_rule, self_rules};
 /// What reaper types into a compacted session left to run by itself, to set it going again. It's
 /// reaper's, not the human's.
 pub const CARRY_ON: &str = "Carry on with the work above.";
+/// What reaper says to a session that stopped at its usage limit, once the limit has reset. The
+/// pi extension says it too.
+pub const LIMIT_RESET: &str = "The usage limit has reset. Carry on with the work above.";
+
+/// One of reaper's own lines, setting a session going again: never the human's prompt.
+pub fn by_reaper(prompt: &str) -> bool {
+    matches!(prompt.trim(), CARRY_ON | LIMIT_RESET)
+}
 /// Prompts kept per session: the first, which usually says what the work is, and the latest.
 const PROMPTS: usize = 8;
 /// A prompt can be a pasted file or log; this much of it is kept.
@@ -46,8 +54,7 @@ impl Engine {
     /// session was started with, arriving as its first prompt: that one is reaper's.
     pub fn prompted(&self, host: &str, agent: &str, prompt: &str) -> bool {
         let prompt = prompt.trim();
-        if prompt == CARRY_ON
-            || self.store.session(host, agent).took_over.as_deref().is_some_and(|t| t.trim() == prompt)
+        if by_reaper(prompt) || self.store.session(host, agent).took_over.as_deref().is_some_and(|t| t.trim() == prompt)
         {
             return false;
         }
@@ -335,6 +342,7 @@ mod tests {
         let engine = sandbox.engine(RULES);
         assert!(engine.prompted("test", "s1", "Fix the login tests."));
         assert!(engine.prompted("test", "s1", "Also update\n\nthe docs."));
+        assert!(!engine.prompted("test", "s1", LIMIT_RESET), "reaper's, carrying it on after a usage limit");
         engine.check(&call("Write", json!({ "file_path": "/work/src/login.rs", "content": "x" })));
         engine.check(&call("Edit", json!({ "file_path": "/work/src/login.rs" })));
         engine.check(&call("edit", json!({ "path": "/elsewhere/notes.md" })));

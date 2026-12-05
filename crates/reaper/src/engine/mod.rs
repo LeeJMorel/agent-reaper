@@ -12,7 +12,7 @@ mod vcs;
 pub mod watcher;
 mod worktrees;
 
-pub use handoff::{CARRY_ON, Helper};
+pub use handoff::{CARRY_ON, Helper, LIMIT_RESET, by_reaper};
 
 use std::fs;
 use std::io;
